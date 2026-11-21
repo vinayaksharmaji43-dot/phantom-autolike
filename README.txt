@@ -53,6 +53,17 @@ host is required if the bot must remain online continuously; keeping Termux open
 and preventing Android battery optimization may help, but does not guarantee
 24/7 uptime.
 
+RAILWAY DEPLOYMENT
+------------------
+- The repository includes a Dockerfile so Railway can build the Python bot
+  without relying on Railpack's language detection.
+- In the Railway service Variables tab, add BOT_TOKEN and ADMIN_ID from your
+  private .env. Do not commit or upload .env.
+- Attach a persistent Railway volume mounted at /data, then set
+  DB_NAME=/data/phantom_bot.db to retain SQLite data across deployments.
+- This bot uses Telegram long polling. Run only one active instance per bot
+  token; running the same token locally and on Railway causes polling conflicts.
+
 ADMIN COMMANDS
 --------------
 /admin
