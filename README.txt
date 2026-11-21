@@ -136,10 +136,11 @@ LIKES-BASED SHOP AND MANUAL PAYMENTS
   `/setlikeprice LIKES AMOUNT`; `/delpackage LIKES` removes one.
   Admin Panel > PAYMENT & PRICING has package, UPI, QR, pending proof, and
   payment-history controls. A custom price immediately updates `/buy`.
-- Configure UPI using `/setupi UPI_ID`. For a QR, send a photo to the bot and
-  reply to it with `/setscanner`, or use the admin panel and upload the photo
-  when prompted. QR and UPI settings are saved in SQLite. Orders snapshot their
-  price, UPI ID, and QR file ID, so later changes do not modify existing orders.
+- Configure UPI using `/setupi UPI_ID`. For a QR, send a photo or an image file
+  to the bot and reply to it with `/setscanner`, or use the admin panel and
+  upload the image when prompted. QR and UPI settings are saved in SQLite.
+  Orders snapshot their price, UPI ID, and QR file ID, so later changes do not
+  modify existing orders.
 - After confirmation, the bot creates a unique `PH-XXXXXXXX` order, displays
   the QR, UPI details, an order-specific `upi://pay` intent, and a compulsory
   screenshot-upload button. UPI intent opening depends on the customer's

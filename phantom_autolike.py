@@ -138,6 +138,20 @@ def setting(key, default=''):
     return r['value'] if r else default
 
 
+def payment_qr_file_id_from_message(message):
+    photos = getattr(message, 'photo', None)
+    if photos:
+        file_id = getattr(photos[-1], 'file_id', None)
+        if isinstance(file_id, str) and file_id.strip():
+            return file_id
+    document = getattr(message, 'document', None)
+    if document and str(getattr(document, 'mime_type', '')).lower().startswith('image/'):
+        file_id = getattr(document, 'file_id', None)
+        if isinstance(file_id, str) and file_id.strip():
+            return file_id
+    return None
+
+
 def set_setting(key, value):
     with db() as c: c.execute('INSERT INTO settings(key,value) VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value', (key, str(value)))
 
@@ -1651,14 +1665,11 @@ async def handle_message(update, context):
         if await handle_admin_broadcast_input(update,context):
             return
         if context.user_data.get('awaiting_payment_qr_upload'):
-            if not m.photo:
-                await m.reply_text(
-                    'Please upload the payment QR as a photo. The previous QR is unchanged.')
-                return
-            qr_file_id=m.photo[-1].file_id
+            qr_file_id=payment_qr_file_id_from_message(m)
             if not qr_file_id:
                 await m.reply_text(
-                    'Telegram did not provide a valid photo file ID. The previous QR is unchanged.')
+                    'Please upload the payment QR as a photo or an image file. '
+                    'The previous QR is unchanged.')
                 return
             set_setting('payment_qr_file_id',qr_file_id)
             context.user_data.pop('awaiting_payment_qr_upload',None)
@@ -2598,17 +2609,13 @@ async def removeupi(update,context):
 async def setscanner(update,context):
     message=update.effective_message
     source=getattr(message,'reply_to_message',None)
-    photos=getattr(source,'photo',None) if source else None
-    if not photos:
+    file_id=payment_qr_file_id_from_message(source) if source else None
+    if not file_id:
         context.user_data['awaiting_payment_qr_upload']=True
         return await message.reply_text(
-            '📸 Please upload the new payment QR as a photo. The existing QR will stay active '
-            'until a valid image is received. You can also reply to an existing QR photo with /setscanner.')
-    photo=photos[-1]
-    file_id=getattr(photo,'file_id',None)
-    if not isinstance(file_id,str) or not file_id.strip():
-        return await message.reply_text(
-            'The replied message has no usable Telegram photo file ID. The saved QR was not changed.')
+            '📸 Please upload the new payment QR as a photo or image file. '
+            'The existing QR will stay active until a valid image is received. '
+            'You can also reply to an existing QR image with /setscanner.')
     set_setting('payment_qr_file_id',file_id)
     await message.reply_text(
         '✅ Payment QR saved. Future orders will use the new QR; existing orders keep their saved QR.')
