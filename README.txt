@@ -77,6 +77,8 @@ ADMIN COMMANDS
 /delpackage LIKES
 /shopprices
 /orders
+/allorders
+/allorderinfo ORDER_ID
 /pending
 /orderstats
 /orderinfo ORDER_ID
@@ -86,14 +88,14 @@ ADMIN COMMANDS
 /setupi UPI_ID
 /showupi
 /removeupi
-/setscanner (reply to a QR photo)
+/setscanner (reply to a QR image)
 /showscanner
 /removescanner
 /pendingpayments
 /addadmin USER_ID
 /removeadmin USER_ID
 /listadmins
-/registeruid FF_UID USER_TG_ID PLAYER_NAME
+/registeruid
 /unregisteruid FF_UID
 /uidinfo FF_UID
 /setautolike FF_UID LIKES USER_TG_ID PLAYER_NAME
@@ -104,6 +106,8 @@ ADMIN COMMANDS
 /addemojipack https://t.me/addemoji/PackShortName
 /listemojipacks
 /setmessage
+/registrationtemplate
+/likeupdatetemplate
 /senduid FF_UID
 /forwarduid FF_UID
 /setchannel https://t.me/PublicChannel
@@ -153,6 +157,9 @@ LIKES-BASED SHOP AND MANUAL PAYMENTS
 - `/pendingpayments` retries sending outstanding payment proofs;
   `/paymenthistory [pending|approved|rejected|all]` filters shop payments;
   `/orders`, `/orderstats`, and `/orderinfo ORDER_ID` inspect shop orders.
+  `/allorders` shows all historical AutoLike and shop orders with All, Pending,
+  Processing, Completed, Cancelled, and Failed filters; `/allorderinfo ORDER_ID`
+  combines details and status actions.
   `/setorderstatus ORDER_ID PROCESSING|COMPLETED|CANCELLED` only permits safe
   forward status transitions and notifies the buyer. Customers can resume
   screenshot submission from `/myorders` after a bot restart.
@@ -207,11 +214,38 @@ ADMIN ACCESS AND DASHBOARD
 
 UID AND ORDER TRACKING
 ----------------------
-Admins register UIDs with /registeruid FF_UID USER_TG_ID PLAYER_NAME.
-The bot can notify the linked buyer and record manual progress, completion, or
-stopping. No Free Fire AutoLike API is configured: the bot does not deliver or
-independently verify likes. Order messages and status labels do not claim that
-likes were delivered automatically.
+- `/registeruid` (or Admin Panel > UID & Orders > Register UID) starts a guided
+  form for Region, FF UID, Targeted Likes, Telegram User ID, FF Name, and FF
+  Level. The final confirmation has Confirm, Edit, and Cancel. Telegram User ID
+  is stored and linked to the UID, but is not shown in the confirmation.
+- Confirming registration creates the AutoLike order in the existing order
+  database and sends the customer the separate Registration Activation
+  template. The legacy `/registeruid FF_UID USER_TG_ID PLAYER_NAME` form can
+  still prefill those values and asks for the remaining fields.
+- The Registration Activation template and AutoLike Update template each have
+  separate immutable Original and editable Active copies. Admin Panel >
+  Messages & Emoji > Registration activation template or Like-update template
+  provides View Original, Edit Active, Preview, Save, and Reset to Original.
+  Editing creates a draft; it becomes active only after Save. Registration
+  variables: `{player_name}`, `{ff_uid}`, `{region}`, `{target_likes}`,
+  `{ff_level}`. Like-update variables: `{player_name}`, `{ff_uid}`, `{region}`,
+  `{before_likes}`, `{after_likes}`, `{ff_level}`, `{likes_given}`,
+  `{target_likes}`, `{progress}`, and `{remaining}`. These templates are
+  separate from `/setmessage`.
+- When an admin message contains the PHANTOM AUTOLIKE SUCCESS fields (Player,
+  UID, Region, Before Likes, After Likes, Likes Given), the bot finds the
+  registered customer and active order, updates admin-reported progress, and
+  immediately generates the saved Active Like Update report. The generated
+  report has Send to Customer, Forward to Group, and Send to Both buttons. Group
+  delivery uses the existing configured CHANNEL_ID. Progress is cumulative
+  Likes Given against the order's Targeted Likes; remaining is never below zero.
+- `/allorders` lists all historical AutoLike and likes-shop orders with filters
+  and pagination. `/allorderinfo ORDER_ID` displays combined details and allowed
+  status actions. `/orderstats` counts all historical orders, reports confirmed
+  revenue from paid orders, and reports admin-tracked/completed likes.
+- No Free Fire AutoLike API is configured: the bot does not itself deliver or
+  independently verify likes. Order messages and status labels do not claim
+  that likes were delivered automatically.
 
 CUSTOM EMOJI AND MESSAGE TEMPLATES
 ----------------------------------

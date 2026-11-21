@@ -31,6 +31,28 @@ DEFAULT_SHOP_PACKAGES = (
     (1000, 5000), (2000, 9000), (3000, 14000),
     (4000, 19000), (5000, 24000), (10000, 49000),
 )
+DEFAULT_REGISTRATION_TEMPLATE = (
+    '✅ PHANTOM AUTOLIKE ACTIVATED\n\n'
+    '👤 Player: {player_name}\n'
+    '🆔 FF UID: {ff_uid}\n'
+    '🌐 Region: {region}\n'
+    '🎚️ FF Level: {ff_level}\n'
+    '❤️ Target Likes: {target_likes}\n\n'
+    'Your AutoLike registration is complete.'
+)
+DEFAULT_LIKE_UPDATE_TEMPLATE = (
+    '👑 PHANTOM AUTOLIKE SUCCESS\n\n'
+    '👤 Player: {player_name}\n'
+    '🆔 UID: {ff_uid}\n'
+    '🌐 Region: {region}\n'
+    '🎚️ FF Level: {ff_level}\n\n'
+    '❤️ Before Likes: {before_likes}\n'
+    '❤️ After Likes: {after_likes}\n'
+    '💎 Likes Given: +{likes_given}\n\n'
+    '🎯 Target Likes: {target_likes}\n'
+    '📊 Progress: {progress}%\n'
+    '⏳ Remaining: {remaining} likes'
+)
 DEFAULT_CHANNEL_ID = os.getenv('CHANNEL_ID', '').strip()
 DEFAULT_CHANNEL_LINK = os.getenv('CHANNEL_LINK', '').strip()
 logging.basicConfig(level=logging.INFO, format='%(asctime)s %(levelname)s %(name)s: %(message)s')
@@ -63,11 +85,12 @@ def init_db():
         CREATE TABLE IF NOT EXISTS settings(key TEXT PRIMARY KEY, value TEXT);
         CREATE TABLE IF NOT EXISTS admin_users(user_id INTEGER PRIMARY KEY, added_by INTEGER NOT NULL, added_at TEXT NOT NULL);
         CREATE TABLE IF NOT EXISTS scheduled_messages(id INTEGER PRIMARY KEY AUTOINCREMENT, target TEXT NOT NULL, content TEXT NOT NULL, send_at TEXT NOT NULL, status TEXT NOT NULL DEFAULT 'pending', created_by INTEGER NOT NULL, created_at TEXT NOT NULL, sent_at TEXT, error TEXT);
-        CREATE TABLE IF NOT EXISTS ff_accounts(ff_uid TEXT PRIMARY KEY, user_id INTEGER NOT NULL, player_name TEXT, created_at TEXT);
+        CREATE TABLE IF NOT EXISTS ff_accounts(ff_uid TEXT PRIMARY KEY, user_id INTEGER NOT NULL, player_name TEXT, created_at TEXT, region TEXT, ff_level INTEGER);
         CREATE TABLE IF NOT EXISTS emoji_packs(id INTEGER PRIMARY KEY AUTOINCREMENT, pack_link TEXT UNIQUE, pack_name TEXT, emoji_map TEXT, added_at TEXT);
         CREATE TABLE IF NOT EXISTS message_templates(id INTEGER PRIMARY KEY CHECK(id=1), content TEXT, entities TEXT, media_type TEXT, media_id TEXT, updated_at TEXT);
-        CREATE TABLE IF NOT EXISTS autolike_orders(id INTEGER PRIMARY KEY AUTOINCREMENT, ff_uid TEXT, user_id INTEGER, player_name TEXT, target_likes INTEGER, manual_likes INTEGER NOT NULL DEFAULT 0, status TEXT DEFAULT 'pending', created_at TEXT, payment_status TEXT NOT NULL DEFAULT 'not_required');
+        CREATE TABLE IF NOT EXISTS autolike_orders(id INTEGER PRIMARY KEY AUTOINCREMENT, ff_uid TEXT, user_id INTEGER, player_name TEXT, target_likes INTEGER, manual_likes INTEGER NOT NULL DEFAULT 0, status TEXT DEFAULT 'pending', created_at TEXT, payment_status TEXT NOT NULL DEFAULT 'not_required', region TEXT, ff_level INTEGER);
         CREATE TABLE IF NOT EXISTS order_events(id INTEGER PRIMARY KEY AUTOINCREMENT, order_id INTEGER NOT NULL, event_type TEXT NOT NULL, details TEXT NOT NULL, created_by INTEGER NOT NULL, created_at TEXT NOT NULL);
+        CREATE TABLE IF NOT EXISTS like_update_reports(report_id TEXT PRIMARY KEY, order_id INTEGER NOT NULL, ff_uid TEXT NOT NULL, admin_id INTEGER NOT NULL, user_id INTEGER NOT NULL, report_text TEXT NOT NULL, customer_sent INTEGER NOT NULL DEFAULT 0, group_sent INTEGER NOT NULL DEFAULT 0, created_at TEXT NOT NULL);
         CREATE TABLE IF NOT EXISTS like_prices(likes INTEGER PRIMARY KEY, price_minor INTEGER NOT NULL, updated_by INTEGER NOT NULL, updated_at TEXT NOT NULL);
         CREATE TABLE IF NOT EXISTS customer_order_requests(id INTEGER PRIMARY KEY AUTOINCREMENT, user_id INTEGER NOT NULL, ff_uid TEXT NOT NULL, target_likes INTEGER NOT NULL, price_minor INTEGER NOT NULL, status TEXT NOT NULL DEFAULT 'pending', created_at TEXT NOT NULL, order_id INTEGER);
         CREATE TABLE IF NOT EXISTS duration_package_prices(days INTEGER PRIMARY KEY, price_minor INTEGER NOT NULL, updated_by INTEGER NOT NULL, updated_at TEXT NOT NULL);
@@ -85,6 +108,19 @@ def init_db():
                 ('payment_status', "TEXT NOT NULL DEFAULT 'not_required'")):
             if column not in order_columns:
                 c.execute(f'ALTER TABLE autolike_orders ADD COLUMN {column} {definition}')
+        for column, definition in (
+                ('region', 'TEXT'),
+                ('ff_level', 'INTEGER')):
+            if column not in order_columns:
+                c.execute(f'ALTER TABLE autolike_orders ADD COLUMN {column} {definition}')
+        account_columns = {
+            row['name'] for row in c.execute('PRAGMA table_info(ff_accounts)')
+        }
+        for column, definition in (
+                ('region', 'TEXT'),
+                ('ff_level', 'INTEGER')):
+            if column not in account_columns:
+                c.execute(f'ALTER TABLE ff_accounts ADD COLUMN {column} {definition}')
         request_columns = {
             row['name'] for row in c.execute('PRAGMA table_info(duration_order_requests)')
         }
@@ -116,6 +152,14 @@ def init_db():
                     (likes,price_minor,ADMIN_ID,now()))
             c.execute(
                 "INSERT INTO settings(key,value) VALUES('shop_packages_seeded','1')")
+        for key, value in (
+                ('registration_template_original', DEFAULT_REGISTRATION_TEMPLATE),
+                ('registration_template_active', DEFAULT_REGISTRATION_TEMPLATE),
+                ('like_update_template_original', DEFAULT_LIKE_UPDATE_TEMPLATE),
+                ('like_update_template_active', DEFAULT_LIKE_UPDATE_TEMPLATE)):
+            c.execute(
+                'INSERT OR IGNORE INTO settings(key,value) VALUES(?,?)',
+                (key,value))
         if DEFAULT_CHANNEL_ID: c.execute("INSERT OR IGNORE INTO settings VALUES('channel_id', ?)", (DEFAULT_CHANNEL_ID,))
         if DEFAULT_CHANNEL_LINK: c.execute("INSERT OR IGNORE INTO settings VALUES('channel_link', ?)", (DEFAULT_CHANNEL_LINK,))
         migration_done = c.execute(
@@ -196,7 +240,8 @@ class AdminPanelMessageProxy:
             if any(self._context.user_data.get(key) for key in
                    ('pending_admin_command','awaiting_forward','awaiting_template',
                     'awaiting_broadcast_target','awaiting_broadcast_message',
-                    'awaiting_payment_qr_upload')):
+                    'awaiting_payment_qr_upload','registration_wizard',
+                    'registration_wizard_step','awaiting_managed_template')):
                 kwargs['reply_markup']=admin_cancel_keyboard()
             else:
                 kwargs['reply_markup']=admin_result_keyboard(self._context)
@@ -374,13 +419,13 @@ async def callbacks(update: Update, context: ContextTypes.DEFAULT_TYPE):
     q=update.callback_query
     if q.data.startswith(
             ('orderreq:','durationreq:','payment:approve:','payment:reject:',
-             'shop:payment:','shop:status:','shop:history:')) \
+             'shop:payment:','shop:status:','shop:history:','like_report:')) \
             and not is_admin(q.from_user.id):
         await q.answer('Admin only.',show_alert=True)
         return
     payment_review_action=q.data.startswith(
         ('payment:approve:','payment:reject:','shop:payment:','shop:status:',
-         'subscribe','unsubscribe'))
+         'like_report:','subscribe','unsubscribe'))
     if not payment_review_action:
         await q.answer()
     if q.data=='order:menu':
@@ -408,6 +453,8 @@ async def callbacks(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await show_shop_payment_history(q.message,q.data.rsplit(':',1)[1],edit=True)
     elif q.data.startswith('shop:status:'):
         await set_shop_order_status_from_callback(q,context)
+    elif q.data.startswith('like_report:'):
+        await deliver_like_update_report(q,context)
     elif q.data=='account':
         await show_customer_account(q.message,q.from_user)
     elif q.data.startswith('order:package:'):
@@ -1662,6 +1709,12 @@ async def handle_message(update, context):
         await handle_customer_payment_proof(update,context)
         return
     if is_admin(user.id):
+        if 'registration_wizard' in context.user_data:
+            await handle_registration_wizard_message(update,context)
+            return
+        if context.user_data.get('awaiting_managed_template'):
+            await handle_managed_template_message(update,context)
+            return
         if await handle_admin_broadcast_input(update,context):
             return
         if context.user_data.get('awaiting_payment_qr_upload'):
@@ -1750,6 +1803,8 @@ async def handle_message(update, context):
                 try: await context.bot.copy_message(row['user_id'],m.chat_id,m.message_id); await m.reply_text(f'✅ Reply sent for {tid}.')
                 except Exception as e: await m.reply_text(f'❌ Could not send reply: {e}')
             return
+        if await handle_like_success_report(update,context):
+            return
         # Admin's ordinary messages are not treated as customer tickets.
         return
     await create_ticket_message(update,context)
@@ -1761,7 +1816,7 @@ def admin_help_text():
         'addadmin': 'USER_ID — Add an administrator (original owner only).',
         'removeadmin': 'USER_ID — Remove a database administrator (original owner only).',
         'listadmins': '— List administrators (original owner only).',
-        'registeruid': 'FF_UID USER_TG_ID PLAYER_NAME — Link a UID to its buyer.',
+        'registeruid': '— Start the step-by-step UID and AutoLike registration.',
         'unregisteruid': 'FF_UID — Remove a UID registration.',
         'uidinfo': 'FF_UID — Show the registered owner for a UID.',
         'setprice': 'DAYS PRICE_IN_RUPEES — Set a duration-based package price.',
@@ -1773,8 +1828,10 @@ def admin_help_text():
         'delpackage': 'LIKES — Remove a shop package.',
         'shopprices': '— List active likes-based shop packages.',
         'orders': '— List recent likes-based customer orders.',
+        'allorders': '— Browse every historical AutoLike and shop order with filters.',
+        'allorderinfo': 'ORDER_ID — Inspect an order and update its status.',
         'pending': '— Review pending payment screenshots.',
-        'orderstats': '— Show likes-based order counts by status.',
+        'orderstats': '— Show all-time order counts, confirmed revenue and likes.',
         'orderinfo': 'ORDER_ID — Inspect a shop order.',
         'setorderstatus': 'ORDER_ID STATUS — Update an allowed shop order status.',
         'setupi': 'UPI_ID — Set the UPI handle used for future checkouts.',
@@ -1794,6 +1851,8 @@ def admin_help_text():
         'addemojipack': 'PACK_LINK — Read and save an emoji pack.',
         'listemojipacks': '— List saved emoji pack links.',
         'setmessage': '— Then send the text or media template to save/replace it.',
+        'registrationtemplate': '— Manage the registration activation template.',
+        'likeupdatetemplate': '— Manage the automatic like-update report template.',
         'senduid': 'FF_UID — Send the saved template to the registered owner.',
         'forwarduid': 'FF_UID — Send the template to the owner and forward that exact message to the channel.',
         'send': 'USER_TG_ID MESSAGE — Send a direct message.',
@@ -1870,19 +1929,17 @@ ADMIN_PANEL_CATEGORIES = {
         ('🆔 Register UID', 'registeruid'),
         ('🗑️ Unregister UID', 'unregisteruid'),
         ('🔍 UID info', 'uidinfo'),
-        ('🧾 Customer orders', 'orders'),
-        ('⏳ Pending payments', 'pendingpayments'),
+        ('📦 All Orders', 'allorders'),
+        ('🔎 Order Details / Status', 'allorderinfo'),
         ('📊 Order statistics', 'orderstats'),
-        ('🔎 Order details', 'orderinfo'),
-        ('✏️ Update order status', 'setorderstatus'),
-        ('💎 Manual AutoLike order', 'setautolike'),
         ('📈 Update likes', 'updatelikes'),
         ('✅ Complete order', 'completeautolike'),
         ('🛑 Stop order', 'stopautolike'),
-        ('📋 Order status', 'orderstatus'),
     ),
     'messages': (
         ('✉️ Set template', 'setmessage'),
+        ('📝 Registration activation template', 'registrationtemplate'),
+        ('📈 Like-update template', 'likeupdatetemplate'),
         ('📤 Send by UID', 'senduid'),
         ('↗️ Send and forward by UID', 'forwarduid'),
         ('🌈 Add emoji pack', 'addemojipack'),
@@ -1932,7 +1989,6 @@ OWNER_PANEL_COMMANDS = (
 )
 
 ADMIN_PANEL_PROMPTS = {
-    'registeruid': 'Send: FF_UID USER_TG_ID PLAYER_NAME',
     'unregisteruid': 'Send the Free Fire UID to unregister.',
     'uidinfo': 'Send the Free Fire UID to look up.',
     'setautolike': 'Send: FF_UID LIKES USER_TG_ID PLAYER_NAME',
@@ -1957,11 +2013,13 @@ ADMIN_PANEL_PROMPTS = {
     'setlikeprice': 'Send: LIKES PRICE_IN_RUPEES (shop price; duration /setprice stays unchanged).',
     'delpackage': 'Send the like quantity to remove from the shop.',
     'orderinfo': 'Send a shop Order ID such as PH-1234ABCD.',
+    'allorderinfo': 'Send an AutoLike order ID (AL-123) or a shop order ID (PH-1234ABCD).',
     'setorderstatus': 'Send: ORDER_ID STATUS (PROCESSING, COMPLETED, or CANCELLED).',
 }
 
 ADMIN_PANEL_DIRECT_COMMANDS = {
-    'adminhelp', 'listemojipacks', 'setmessage', 'channelinfo',
+    'adminhelp', 'registeruid', 'listemojipacks', 'setmessage', 'registrationtemplate',
+    'likeupdatetemplate','allorders','channelinfo',
     'testchannel', 'stats', 'users', 'tickets', 'history', 'backup',
     'scheduled', 'listadmins', 'pricelist', 'pendingorders',
     'showupi', 'removeupi', 'setscanner', 'showscanner',
@@ -2140,7 +2198,10 @@ def clear_admin_flow(context):
             'pending_admin_command','awaiting_forward','awaiting_template',
             'awaiting_broadcast_target','awaiting_broadcast_message',
             'broadcast_target','broadcast_flow_last_message_id','reply_ticket',
-            'awaiting_payment_qr_upload'):
+            'awaiting_payment_qr_upload','registration_wizard',
+            'registration_wizard_step','registration_wizard_editing',
+            'awaiting_managed_template','managed_template_draft',
+            'managed_template_draft_type'):
         context.user_data.pop(key,None)
 
 
@@ -2187,6 +2248,15 @@ async def handle_admin_panel_callback(q, context):
             f'Now send any text, photo, video, document, sticker, or other Telegram message to broadcast to {target}.',
             reply_markup=admin_cancel_keyboard())
         return
+    if action.startswith('registration:'):
+        await handle_registration_callback(action,q,context)
+        return
+    if action.startswith('template:'):
+        await handle_template_admin_callback(action,q,context)
+        return
+    if action.startswith('orders:'):
+        await handle_all_orders_callback(action,q,context)
+        return
     if not action.startswith('cmd:'):
         await edit_admin_panel(context,'Unknown admin panel action.')
         return
@@ -2229,16 +2299,439 @@ async def handle_admin_panel_callback(q, context):
 
 @admin_only
 async def register_uid(update,context):
-    a=context.args
-    if len(a)<3: return await update.message.reply_text('Usage: /registeruid FF_UID USER_TG_ID PLAYER_NAME')
-    uid=a[0]
-    if not uid.isdigit(): return await update.message.reply_text('FF_UID must be numeric.')
-    if not a[1].isdigit() or int(a[1]) <= 0: return await update.message.reply_text('USER_TG_ID must be a positive numeric Telegram ID.')
-    target=int(a[1]); name=' '.join(a[2:])
-    existing=registered_user(uid)
-    with db() as c: c.execute('INSERT INTO ff_accounts(ff_uid,user_id,player_name,created_at) VALUES(?,?,?,?) ON CONFLICT(ff_uid) DO UPDATE SET user_id=excluded.user_id,player_name=excluded.player_name,created_at=excluded.created_at',(uid,target,name,now()))
-    action='updated' if existing else 'registered'
-    await update.message.reply_text(f'✅ UID {uid} {action} for Telegram user {target} ({name}).')
+    initial={}
+    args=context.args
+    if args:
+        if (len(args)<3 or not args[0].isascii() or not args[0].isdigit()
+                or not 6<=len(args[0])<=20):
+            return await update.effective_message.reply_text(
+                'Use /registeruid without arguments to start registration. '
+                'Legacy format: /registeruid FF_UID USER_TG_ID PLAYER_NAME.')
+        if (not args[1].isascii() or not args[1].isdigit()
+                or not 0<int(args[1])<=MAX_SQLITE_INT):
+            return await update.effective_message.reply_text(
+                'Telegram User ID must be a positive number.')
+        if not ' '.join(args[2:]).strip() or len(' '.join(args[2:]))>64:
+            return await update.effective_message.reply_text(
+                'FF Name must be between 1 and 64 characters.')
+        initial={
+            'ff_uid':args[0],
+            'user_id':int(args[1]),
+            'player_name':' '.join(args[2:]),
+        }
+    await start_registration_wizard(update.effective_message,context,initial)
+
+
+REGISTRATION_FIELDS=(
+    'region','ff_uid','target_likes','user_id','player_name','ff_level')
+REGISTRATION_FIELD_PROMPTS={
+    'region':'🌐 Enter the Free Fire region (for example: IND).',
+    'ff_uid':'🆔 Enter the numeric Free Fire UID.',
+    'target_likes':'❤️ Enter the targeted likes as a positive number.',
+    'user_id':'👤 Enter the customer Telegram User ID.',
+    'player_name':'🎮 Enter the Free Fire player name.',
+    'ff_level':'🎚️ Enter the Free Fire level as a positive number.',
+}
+REGISTRATION_FIELD_LABELS={
+    'region':'Region',
+    'ff_uid':'FF UID',
+    'target_likes':'Targeted Likes',
+    'user_id':'Telegram User ID',
+    'player_name':'FF Name',
+    'ff_level':'FF Level',
+}
+
+
+def registration_next_field(values):
+    return next((field for field in REGISTRATION_FIELDS if field not in values),None)
+
+
+async def start_registration_wizard(message,context,initial=None):
+    context.user_data['registration_wizard']=dict(initial or {})
+    context.user_data.pop('registration_wizard_editing',None)
+    field=registration_next_field(context.user_data['registration_wizard'])
+    if field is None:
+        return await show_registration_confirmation(message,context)
+    context.user_data['registration_wizard_step']=field
+    await message.reply_text(
+        REGISTRATION_FIELD_PROMPTS[field],reply_markup=admin_cancel_keyboard())
+
+
+def registration_summary(values):
+    return (
+        '🔰 PHANTOM AUTOLIKE REGISTRATION\n\n'
+        f"🌐 Region: {values['region']}\n"
+        f"🆔 FF UID: {values['ff_uid']}\n"
+        f"❤️ Targeted Likes: {values['target_likes']:,}\n"
+        f"👤 Customer: {values['player_name']}\n"
+        f"🎚️ FF Level: {values['ff_level']}\n\n"
+        'Review the registration details.'
+    )
+
+
+def registration_confirmation_keyboard():
+    return InlineKeyboardMarkup([[
+        InlineKeyboardButton(
+            '✅ Confirm',callback_data='admin:registration:confirm',
+            style=KeyboardButtonStyle.SUCCESS),
+        InlineKeyboardButton(
+            '✏️ Edit',callback_data='admin:registration:edit',
+            style=KeyboardButtonStyle.PRIMARY),
+        InlineKeyboardButton(
+            '❌ Cancel',callback_data='admin:registration:cancel',
+            style=KeyboardButtonStyle.DANGER),
+    ]])
+
+
+async def show_registration_confirmation(message,context):
+    text=registration_summary(context.user_data['registration_wizard'])
+    keyboard=registration_confirmation_keyboard()
+    if context.user_data.get('admin_panel_message_id'):
+        await edit_admin_panel(context,text,reply_markup=keyboard)
+    else:
+        await message.reply_text(text,reply_markup=keyboard)
+
+
+async def handle_registration_wizard_message(update,context):
+    values=context.user_data.get('registration_wizard')
+    if not isinstance(values,dict):
+        context.user_data.pop('registration_wizard',None)
+        context.user_data.pop('registration_wizard_step',None)
+        return
+    message=update.effective_message
+    reply=(
+        AdminPanelMessageProxy(context,message)
+        if context.user_data.get('admin_panel_message_id') else message)
+    raw=(message.text or '').strip() if message else ''
+    field=context.user_data.get('registration_wizard_step')
+    if field not in REGISTRATION_FIELDS:
+        context.user_data.pop('registration_wizard_step',None)
+        return await show_registration_confirmation(reply,context)
+    value=raw
+    if field=='region':
+        if not value or len(value)>32 or any(ch.isspace() for ch in value):
+            return await reply.reply_text(
+                'Enter a region code up to 32 characters without spaces.',
+                reply_markup=admin_cancel_keyboard())
+    elif field=='ff_uid':
+        if not value.isascii() or not value.isdigit() or not 6<=len(value)<=20:
+            return await reply.reply_text(
+                'FF UID must contain 6–20 digits.',
+                reply_markup=admin_cancel_keyboard())
+    elif field=='target_likes':
+        if not value.isascii() or not value.isdigit() or not 0<int(value)<=MAX_SQLITE_INT:
+            return await reply.reply_text(
+                'Targeted Likes must be a positive whole number.',
+                reply_markup=admin_cancel_keyboard())
+        value=int(value)
+    elif field=='user_id':
+        if not value.isascii() or not value.isdigit() or not 0<int(value)<=MAX_SQLITE_INT:
+            return await reply.reply_text(
+                'Telegram User ID must be a positive whole number.',
+                reply_markup=admin_cancel_keyboard())
+        value=int(value)
+    elif field=='player_name':
+        if not value or len(value)>64:
+            return await reply.reply_text(
+                'FF Name must be between 1 and 64 characters.',
+                reply_markup=admin_cancel_keyboard())
+    elif field=='ff_level':
+        if not value.isascii() or not value.isdigit() or not 0<int(value)<=1000:
+            return await reply.reply_text(
+                'FF Level must be between 1 and 1000.',
+                reply_markup=admin_cancel_keyboard())
+        value=int(value)
+    values[field]=value
+    if context.user_data.pop('registration_wizard_editing',False):
+        context.user_data.pop('registration_wizard_step',None)
+        return await show_registration_confirmation(reply,context)
+    next_field=registration_next_field(values)
+    if next_field:
+        context.user_data['registration_wizard_step']=next_field
+        return await reply.reply_text(
+            REGISTRATION_FIELD_PROMPTS[next_field],
+            reply_markup=admin_cancel_keyboard())
+    context.user_data.pop('registration_wizard_step',None)
+    await show_registration_confirmation(reply,context)
+
+
+def registration_edit_keyboard():
+    buttons=[
+        [
+            InlineKeyboardButton(
+                REGISTRATION_FIELD_LABELS[field],
+                callback_data=f'admin:registration:field:{field}',
+                style=KeyboardButtonStyle.PRIMARY)
+        ]
+        for field in REGISTRATION_FIELDS
+    ]
+    buttons.append([
+        InlineKeyboardButton(
+            '⬅️ Back to confirmation',
+            callback_data='admin:registration:summary',
+            style=KeyboardButtonStyle.SUCCESS)
+    ])
+    return InlineKeyboardMarkup(buttons)
+
+
+async def confirm_uid_registration(q,context):
+    values=context.user_data.get('registration_wizard')
+    if not isinstance(values,dict) or registration_next_field(values):
+        return await edit_admin_panel(
+            context,'Registration details are incomplete.',
+            reply_markup=admin_result_keyboard(context))
+    timestamp=now()
+    with db() as c:
+        c.execute(
+            'INSERT INTO ff_accounts(ff_uid,user_id,player_name,created_at,region,ff_level) '
+            'VALUES(?,?,?,?,?,?) ON CONFLICT(ff_uid) DO UPDATE SET '
+            'user_id=excluded.user_id,player_name=excluded.player_name,'
+            'created_at=excluded.created_at,region=excluded.region,ff_level=excluded.ff_level',
+            (values['ff_uid'],values['user_id'],values['player_name'],timestamp,
+             values['region'],values['ff_level']))
+        order=c.execute(
+            'INSERT INTO autolike_orders('
+            'ff_uid,user_id,player_name,target_likes,manual_likes,status,created_at,'
+            'payment_status,region,ff_level) '
+            "VALUES(?,?,?, ?,0,'pending',?,'not_required',?,?)",
+            (values['ff_uid'],values['user_id'],values['player_name'],
+             values['target_likes'],timestamp,values['region'],values['ff_level']))
+        c.execute(
+            'INSERT INTO order_events(order_id,event_type,details,created_by,created_at) '
+            'VALUES(?,?,?,?,?)',
+            (order.lastrowid,'registered_with_autolike',
+             f"Target: {values['target_likes']}; region: {values['region']}; "
+             f"level: {values['ff_level']}",q.from_user.id,timestamp))
+    template=setting(
+        'registration_template_active',DEFAULT_REGISTRATION_TEMPLATE)
+    activation=render_template(template,{
+        'player_name':values['player_name'],
+        'ff_uid':values['ff_uid'],
+        'region':values['region'],
+        'target_likes':f"{values['target_likes']:,}",
+        'ff_level':str(values['ff_level']),
+    })
+    try:
+        await context.bot.send_message(values['user_id'],activation)
+        activation_result='Customer activation message sent.'
+    except TelegramError:
+        log.exception('Could not send activation message for FF UID %s',values['ff_uid'])
+        activation_result='Registration saved, but Telegram could not deliver the activation message.'
+    context.user_data.pop('registration_wizard',None)
+    context.user_data.pop('registration_wizard_step',None)
+    context.user_data.pop('registration_wizard_editing',None)
+    await q.edit_message_text(
+        '✅ UID registered and AutoLike order created.\n'
+        f"🎮 Player: {values['player_name']}\n"
+        f"🆔 FF UID: {values['ff_uid']}\n"
+        f"❤️ Target: {values['target_likes']:,} likes\n"
+        f'📨 {activation_result}',
+        reply_markup=admin_result_keyboard(context))
+
+
+async def handle_registration_callback(action,q,context):
+    values=context.user_data.get('registration_wizard')
+    if action=='registration:cancel':
+        context.user_data.pop('registration_wizard',None)
+        context.user_data.pop('registration_wizard_step',None)
+        context.user_data.pop('registration_wizard_editing',None)
+        await q.edit_message_text(
+            'UID registration cancelled.',reply_markup=admin_result_keyboard(context))
+    elif action=='registration:edit':
+        if not isinstance(values,dict):
+            return await edit_admin_panel(
+                context,'Registration session expired.',
+                reply_markup=admin_result_keyboard(context))
+        await q.edit_message_text(
+            'Choose a field to edit:',reply_markup=registration_edit_keyboard())
+    elif action=='registration:summary':
+        if not isinstance(values,dict):
+            return await edit_admin_panel(
+                context,'Registration session expired.',
+                reply_markup=admin_result_keyboard(context))
+        await edit_admin_panel(
+            context,registration_summary(values),
+            reply_markup=registration_confirmation_keyboard())
+    elif action.startswith('registration:field:'):
+        field=action.rsplit(':',1)[1]
+        if not isinstance(values,dict) or field not in REGISTRATION_FIELDS:
+            return await edit_admin_panel(
+                context,'Invalid registration field.',
+                reply_markup=admin_result_keyboard(context))
+        context.user_data['registration_wizard_step']=field
+        context.user_data['registration_wizard_editing']=True
+        await q.edit_message_text(
+            REGISTRATION_FIELD_PROMPTS[field],
+            reply_markup=admin_cancel_keyboard())
+    elif action=='registration:confirm':
+        await confirm_uid_registration(q,context)
+
+
+TEMPLATE_CONFIG={
+    'registration':{
+        'label':'Registration Activation',
+        'original':'registration_template_original',
+        'active':'registration_template_active',
+        'sample':{
+            'player_name':'Example Player','ff_uid':'1234567890',
+            'region':'IND','target_likes':'2,500','ff_level':'65',
+        },
+    },
+    'likeupdate':{
+        'label':'AutoLike Update',
+        'original':'like_update_template_original',
+        'active':'like_update_template_active',
+        'sample':{
+            'player_name':'Example Player','ff_uid':'1234567890',
+            'region':'IND','ff_level':'65',
+            'before_likes':'1,500','after_likes':'2,500',
+            'likes_given':'1,000','target_likes':'5,000',
+            'progress':'20','remaining':'4,000',
+        },
+    },
+}
+
+
+def render_template(template,values):
+    return re.sub(
+        r'\{([a-z_]+)\}',
+        lambda match:str(values.get(match.group(1),match.group(0))),
+        template or '')
+
+
+def template_controls_keyboard(template_type):
+    rows=[
+        [InlineKeyboardButton(
+            '📄 View Original Template',
+            callback_data=f'admin:template:{template_type}:original',
+            style=KeyboardButtonStyle.PRIMARY)],
+        [InlineKeyboardButton(
+            '✏️ Edit Active Template',
+            callback_data=f'admin:template:{template_type}:edit',
+            style=KeyboardButtonStyle.SUCCESS)],
+        [InlineKeyboardButton(
+            '👁 Preview Template',
+            callback_data=f'admin:template:{template_type}:preview',
+            style=KeyboardButtonStyle.PRIMARY)],
+        [InlineKeyboardButton(
+            '💾 Save Template',
+            callback_data=f'admin:template:{template_type}:save',
+            style=KeyboardButtonStyle.SUCCESS)],
+        [InlineKeyboardButton(
+            '🔄 Reset to Original',
+            callback_data=f'admin:template:{template_type}:reset',
+            style=KeyboardButtonStyle.DANGER)],
+        [InlineKeyboardButton(
+            '⬅️ Back to Messages',
+            callback_data='admin:category:messages',
+            style=KeyboardButtonStyle.PRIMARY)],
+    ]
+    return InlineKeyboardMarkup(rows)
+
+
+async def show_template_admin_menu(message,context,template_type):
+    config=TEMPLATE_CONFIG[template_type]
+    text=(
+        f"📝 {config['label']} Template\n\n"
+        'Edit creates an unsaved draft. Preview it, then use Save Template to '
+        'make it active. Reset restores the immutable original.')
+    await message.reply_text(
+        text,reply_markup=template_controls_keyboard(template_type))
+
+
+@admin_only
+async def registration_template_menu(update,context):
+    await show_template_admin_menu(
+        update.effective_message,context,'registration')
+
+
+@admin_only
+async def like_update_template_menu(update,context):
+    await show_template_admin_menu(
+        update.effective_message,context,'likeupdate')
+
+
+async def handle_template_admin_callback(action,q,context):
+    parts=action.split(':')
+    if len(parts)!=3 or parts[1] not in TEMPLATE_CONFIG:
+        return await edit_admin_panel(
+            context,'Invalid template action.',
+            reply_markup=admin_result_keyboard(context))
+    template_type,operation=parts[1],parts[2]
+    config=TEMPLATE_CONFIG[template_type]
+    keyboard=template_controls_keyboard(template_type)
+    if operation=='original':
+        body=setting(config['original'])
+        return await edit_admin_panel(
+            context,f"📄 ORIGINAL {config['label'].upper()} TEMPLATE\n\n{body}",
+            reply_markup=keyboard)
+    if operation=='edit':
+        if context.user_data.get('managed_template_draft_type')!=template_type:
+            context.user_data['managed_template_draft']=setting(config['active'])
+        context.user_data['awaiting_managed_template']=template_type
+        context.user_data['managed_template_draft_type']=template_type
+        return await edit_admin_panel(
+            context,
+            f"Send the full new {config['label']} template as a text message. "
+            'It will remain a draft until you press Save Template.',
+            reply_markup=admin_cancel_keyboard())
+    if operation=='preview':
+        draft=context.user_data.get('managed_template_draft')
+        template=(
+            draft if context.user_data.get('managed_template_draft_type')==template_type
+            and draft is not None else setting(config['active']))
+        preview=render_template(template,config['sample'])
+        return await edit_admin_panel(
+            context,f"👁 {config['label'].upper()} TEMPLATE PREVIEW\n\n{preview}",
+            reply_markup=keyboard)
+    if operation=='save':
+        draft=context.user_data.get('managed_template_draft')
+        if (context.user_data.get('managed_template_draft_type')!=template_type
+                or draft is None):
+            return await edit_admin_panel(
+                context,'No unsaved draft for this template.',
+                reply_markup=keyboard)
+        set_setting(config['active'],draft)
+        context.user_data.pop('managed_template_draft',None)
+        context.user_data.pop('managed_template_draft_type',None)
+        context.user_data.pop('awaiting_managed_template',None)
+        return await edit_admin_panel(
+            context,f"✅ {config['label']} active template saved.",
+            reply_markup=keyboard)
+    if operation=='reset':
+        set_setting(config['active'],setting(config['original']))
+        if context.user_data.get('managed_template_draft_type')==template_type:
+            context.user_data.pop('managed_template_draft',None)
+            context.user_data.pop('managed_template_draft_type',None)
+            context.user_data.pop('awaiting_managed_template',None)
+        return await edit_admin_panel(
+            context,f"✅ {config['label']} active template reset to original.",
+            reply_markup=keyboard)
+    await edit_admin_panel(
+        context,'Unknown template action.',reply_markup=keyboard)
+
+
+async def handle_managed_template_message(update,context):
+    template_type=context.user_data.get('awaiting_managed_template')
+    config=TEMPLATE_CONFIG.get(template_type)
+    message=update.effective_message
+    content=(message.text or '').strip() if message else ''
+    reply=(
+        AdminPanelMessageProxy(context,message)
+        if context.user_data.get('admin_panel_message_id') else message)
+    if not config:
+        context.user_data.pop('awaiting_managed_template',None)
+        return await reply.reply_text('Template edit session expired.')
+    if not content or len(content)>3500:
+        return await reply.reply_text(
+            'Template must contain text and be no longer than 3,500 characters.')
+    context.user_data['managed_template_draft']=content
+    context.user_data['managed_template_draft_type']=template_type
+    context.user_data.pop('awaiting_managed_template',None)
+    await reply.reply_text(
+        f"✅ {config['label']} template draft recorded. It is not active yet; "
+        'preview it or press Save Template.',
+        reply_markup=template_controls_keyboard(template_type))
 
 @admin_only
 async def unregister_uid(update,context):
@@ -2365,18 +2858,380 @@ async def shop_orders(update,context):
     await update.effective_message.reply_text(text)
 
 
+def normalized_order_status(status,order_type):
+    value=(status or '').strip().lower()
+    if order_type=='shop':
+        return {
+            'waiting_for_screenshot':'pending',
+            'payment_pending':'pending',
+            'processing':'processing',
+            'completed':'completed',
+            'cancelled':'cancelled',
+            'rejected':'failed',
+            'failed':'failed',
+        }.get(value,'pending')
+    return {
+        'pending':'pending',
+        'awaiting_payment':'pending',
+        'payment_review':'pending',
+        'in_progress':'processing',
+        'processing':'processing',
+        'completed':'completed',
+        'stopped':'cancelled',
+        'cancelled':'cancelled',
+        'failed':'failed',
+        'payment_rejected':'failed',
+        'rejected':'failed',
+    }.get(value,'failed')
+
+
+def all_order_rows(status_filter='all'):
+    with db() as c:
+        legacy=c.execute(
+            'SELECT id,user_id,ff_uid,player_name,target_likes,manual_likes,status,'
+            'created_at,price_minor,payment_status FROM autolike_orders').fetchall()
+        shop=c.execute(
+            'SELECT order_id,user_id,ff_uid,likes AS target_likes,0 AS manual_likes,'
+            'status,created_at,price_minor,payment_status FROM shop_orders').fetchall()
+    rows=[]
+    for row in legacy:
+        normalized=normalized_order_status(row['status'],'legacy')
+        if status_filter not in {'all',normalized}:
+            continue
+        rows.append({
+            'kind':'legacy','id':str(row['id']),'user_id':row['user_id'],
+            'ff_uid':row['ff_uid'],'player_name':row['player_name'],
+            'target_likes':row['target_likes'],'manual_likes':row['manual_likes'],
+            'status':normalized,'raw_status':row['status'],
+            'payment_status':row['payment_status'],'price_minor':row['price_minor'],
+            'created_at':row['created_at'] or '',
+        })
+    for row in shop:
+        normalized=normalized_order_status(row['status'],'shop')
+        if status_filter not in {'all',normalized}:
+            continue
+        rows.append({
+            'kind':'shop','id':row['order_id'],'user_id':row['user_id'],
+            'ff_uid':row['ff_uid'],'player_name':None,
+            'target_likes':row['target_likes'],'manual_likes':0,
+            'status':normalized,'raw_status':row['status'],
+            'payment_status':row['payment_status'],'price_minor':row['price_minor'],
+            'created_at':row['created_at'] or '',
+        })
+    rows.sort(key=lambda row:(row['created_at'],row['id']),reverse=True)
+    return rows
+
+
+ALL_ORDER_FILTERS=('all','pending','processing','completed','cancelled','failed')
+
+
+def all_orders_keyboard(status_filter,page,total):
+    rows=[]
+    labels={
+        'all':'All','pending':'Pending','processing':'Processing',
+        'completed':'Completed','cancelled':'Cancelled','failed':'Failed',
+    }
+    for start in range(0,len(ALL_ORDER_FILTERS),2):
+        rows.append([
+            InlineKeyboardButton(
+                ('• ' if key==status_filter else '')+labels[key],
+                callback_data=f'admin:orders:filter:{key}:0',
+                style=KeyboardButtonStyle.SUCCESS if key==status_filter
+                else KeyboardButtonStyle.PRIMARY)
+            for key in ALL_ORDER_FILTERS[start:start+2]
+        ])
+    nav=[]
+    if page>0:
+        nav.append(InlineKeyboardButton(
+            '⬅️ Previous',
+            callback_data=f'admin:orders:filter:{status_filter}:{max(page-10,0)}'))
+    if page+10<total:
+        nav.append(InlineKeyboardButton(
+            'Next ➡️',
+            callback_data=f'admin:orders:filter:{status_filter}:{page+10}'))
+    if nav:
+        rows.append(nav)
+    rows.append([InlineKeyboardButton(
+        '⬅️ Back to Admin Panel',callback_data='admin:menu')])
+    return InlineKeyboardMarkup(rows)
+
+
+async def show_all_orders(message,context,status_filter='all',page=0):
+    if status_filter not in ALL_ORDER_FILTERS:
+        status_filter='all'
+    rows=all_order_rows(status_filter)
+    last_page=max((len(rows)-1)//10*10,0)
+    page=min(max(0,(page//10)*10),last_page)
+    selected=rows[page:page+10]
+    title=f"📦 ALL ORDERS · {status_filter.upper()}\nTotal: {len(rows)}"
+    if selected:
+        lines=[title,'']
+        for row in selected:
+            ref=f"AL-{row['id']}" if row['kind']=='legacy' else row['id']
+            progress=(
+                f" · {row['manual_likes']:,}/{row['target_likes']:,} likes"
+                if row['kind']=='legacy' and row['target_likes'] is not None
+                else f" · {row['target_likes']:,} likes")
+            amount=(
+                f" · {format_price_minor(row['price_minor'])}"
+                if row['price_minor'] is not None else '')
+            lines.append(
+                f"{ref} · UID {row['ff_uid']}{progress}{amount}\n"
+                f"Status: {row['status'].title()} · Payment: {row['payment_status']}\n"
+                f"Created: {row['created_at'] or '—'}")
+        lines.append(f'\nShowing {page+1}–{page+len(selected)} of {len(rows)}.')
+    else:
+        lines=[title,'','No orders match this filter.']
+    markup=all_orders_keyboard(status_filter,page,len(rows))
+    if context.user_data.get('admin_panel_message_id'):
+        await edit_admin_panel(context,'\n'.join(lines),reply_markup=markup)
+    else:
+        await message.reply_text('\n'.join(lines),reply_markup=markup)
+
+
+@admin_only
+async def all_orders(update,context):
+    await show_all_orders(update.effective_message,context)
+
+
+def legacy_order_transition_buttons(order):
+    transitions={
+        'pending':('processing','cancelled','failed'),
+        'in_progress':('processing','completed','stopped','failed'),
+    }
+    actions=transitions.get(order['status'],())
+    return [
+        InlineKeyboardButton(
+            {'in_progress':'Processing','stopped':'Cancelled'}.get(
+                status,status.replace('_',' ').title()),
+            callback_data=f"admin:orders:set:legacy:{order['id']}:{status}",
+            style=KeyboardButtonStyle.DANGER if status in {'cancelled','stopped','failed'}
+            else KeyboardButtonStyle.SUCCESS)
+        for status in actions
+    ]
+
+
+def all_order_detail_keyboard(kind,order):
+    rows=[]
+    if kind=='legacy':
+        buttons=legacy_order_transition_buttons(order)
+        rows.extend([buttons[index:index+2] for index in range(0,len(buttons),2)])
+        ref=f"AL-{order['id']}"
+    else:
+        allowed=SHOP_STATUS_TRANSITIONS.get(order['status'],set())
+        buttons=[
+            InlineKeyboardButton(
+                status.title(),
+                callback_data=f"admin:orders:set:shop:{order['order_id']}:{status}",
+                style=KeyboardButtonStyle.DANGER if status in {'CANCELLED','REJECTED'}
+                else KeyboardButtonStyle.SUCCESS)
+            for status in sorted(allowed)
+        ]
+        rows.extend([buttons[index:index+2] for index in range(0,len(buttons),2)])
+        ref=order['order_id']
+    rows.append([InlineKeyboardButton(
+        '⬅️ Back to All Orders',callback_data='admin:orders:filter:all:0')])
+    return InlineKeyboardMarkup(rows),ref
+
+
+def fetch_all_order_detail(kind,order_id):
+    if kind=='legacy' and not str(order_id).isdigit():
+        return None
+    with db() as c:
+        if kind=='legacy':
+            return c.execute(
+                'SELECT o.*,COALESCE(o.region,a.region) AS region,'
+                'COALESCE(o.ff_level,a.ff_level) AS ff_level '
+                'FROM autolike_orders o LEFT JOIN ff_accounts a ON a.ff_uid=o.ff_uid '
+                'WHERE o.id=?',(int(order_id),)).fetchone()
+        return c.execute(
+            'SELECT * FROM shop_orders WHERE order_id=?',(order_id,)).fetchone()
+
+
+def all_order_detail_text(kind,order):
+    if kind=='legacy':
+        target=(
+            f"{order['target_likes']:,}"
+            if order['target_likes'] is not None else '—')
+        return (
+            '🔎 AUTO LIKE ORDER DETAILS / STATUS\n\n'
+            f"Order: AL-{order['id']}\n"
+            f"Player: {order['player_name'] or '—'}\n"
+            f"FF UID: {order['ff_uid']}\n"
+            f"Region: {order['region'] or '—'}\n"
+            f"FF Level: {order['ff_level'] or '—'}\n"
+            f"Target Likes: {target}\n"
+            f"Progress: {order['manual_likes']:,}\n"
+            f"Status: {normalized_order_status(order['status'],'legacy').title()}\n"
+            f"Payment: {order['payment_status']}\n"
+            f"Amount: {format_price_minor(order['price_minor']) if order['price_minor'] else '—'}\n"
+            f"Created: {order['created_at'] or '—'}")
+    return (
+        '🔎 SHOP ORDER DETAILS / STATUS\n\n'
+        f"Order: {order['order_id']}\n"
+        f"Customer: {order['full_name']}\n"
+        f"FF UID: {order['ff_uid']}\n"
+        f"Package: {shop_package_name(order['likes'])}\n"
+        f"Amount: {format_price_minor(order['price_minor'])}\n"
+        f"Status: {normalized_order_status(order['status'],'shop').title()}\n"
+        f"Payment: {order['payment_status']}\n"
+        f"Created: {order['created_at']}")
+
+
+@admin_only
+async def all_order_info(update,context):
+    if len(context.args)!=1:
+        return await update.effective_message.reply_text(
+            'Usage: /allorderinfo AL-ORDER_ID or SHOP_ORDER_ID')
+    raw=context.args[0].upper()
+    kind='legacy' if raw.startswith('AL-') or raw.isdigit() else 'shop'
+    order_id=raw[3:] if raw.startswith('AL-') else raw
+    if kind=='legacy' and not order_id.isdigit():
+        return await update.effective_message.reply_text('AutoLike order IDs must be numeric.')
+    order=fetch_all_order_detail(kind,order_id)
+    if not order:
+        return await update.effective_message.reply_text('Order not found.')
+    keyboard,_=all_order_detail_keyboard(kind,order)
+    await update.effective_message.reply_text(
+        all_order_detail_text(kind,order),reply_markup=keyboard)
+
+
+async def update_all_order_status(action,q,context):
+    parts=action.split(':')
+    if len(parts)!=5 or parts[2] not in {'legacy','shop'}:
+        return await edit_admin_panel(
+            context,'Invalid order status action.',
+            reply_markup=admin_result_keyboard(context))
+    _,_,kind,order_id,new_status=parts
+    display_status={
+        'in_progress':'Processing','stopped':'Cancelled',
+    }.get(new_status,new_status.title())
+    with db() as c:
+        if kind=='legacy':
+            order=c.execute(
+                'SELECT id,user_id,ff_uid,status FROM autolike_orders WHERE id=?',
+                (order_id,)).fetchone()
+            allowed={
+                'pending':{'in_progress','cancelled','failed'},
+                'in_progress':{'completed','stopped','failed'},
+            }
+            if not order or new_status not in allowed.get(order['status'],set()):
+                return await edit_admin_panel(
+                    context,'Order not found or this status change is not allowed.',
+                    reply_markup=admin_result_keyboard(context))
+            changed=c.execute(
+                'UPDATE autolike_orders SET status=? WHERE id=? AND status=?',
+                (new_status,order['id'],order['status']))
+            if changed.rowcount!=1:
+                return await edit_admin_panel(
+                    context,'Order status changed elsewhere; reopen the order and retry.',
+                    reply_markup=admin_result_keyboard(context))
+            c.execute(
+                'INSERT INTO order_events(order_id,event_type,details,created_by,created_at) '
+                'VALUES(?,?,?,?,?)',
+                (order['id'],'status_changed',
+                 f"Status changed to {new_status} by admin {q.from_user.id}",
+                 q.from_user.id,now()))
+            notify_user=order['user_id']
+            notify_text=(
+                f'📦 Your AutoLike order for UID {order["ff_uid"]} '
+                f'is now {display_status}.')
+        else:
+            order=c.execute(
+                'SELECT order_id,user_id,ff_uid,status FROM shop_orders WHERE order_id=?',
+                (order_id,)).fetchone()
+            if (not order
+                    or new_status not in SHOP_STATUS_TRANSITIONS.get(order['status'],set())):
+                return await edit_admin_panel(
+                    context,'Order not found or this status change is not allowed.',
+                    reply_markup=admin_result_keyboard(context))
+            changed=c.execute(
+                'UPDATE shop_orders SET status=?,updated_at=?,review_note=? '
+                'WHERE order_id=? AND status=?',
+                (new_status,now(),
+                 f'Status changed to {new_status} by admin {q.from_user.id}',
+                 order_id,order['status']))
+            if changed.rowcount!=1:
+                return await edit_admin_panel(
+                    context,'Order status changed elsewhere; reopen the order and retry.',
+                    reply_markup=admin_result_keyboard(context))
+            notify_user=order['user_id']
+            notify_text=f'📦 Order {order_id} status updated to {new_status}.'
+    try:
+        await context.bot.send_message(notify_user,notify_text)
+        notify='Customer notified.'
+    except TelegramError:
+        log.exception('Could not notify customer for order %s',order_id)
+        notify='Customer notification failed.'
+    await edit_admin_panel(
+        context,f'✅ Order status updated to {display_status}. {notify}',
+        reply_markup=InlineKeyboardMarkup([[
+            InlineKeyboardButton(
+                '⬅️ Back to All Orders',
+                callback_data='admin:orders:filter:all:0')
+        ]]))
+
+
+async def handle_all_orders_callback(action,q,context):
+    parts=action.split(':')
+    if len(parts)==4 and parts[1]=='filter':
+        status_filter=parts[2]
+        try:
+            page=max(0,int(parts[3]))
+        except ValueError:
+            page=0
+        return await show_all_orders(q.message,context,status_filter,page)
+    if len(parts)==4 and parts[1]=='detail' and parts[2] in {'legacy','shop'}:
+        kind,order_id=parts[2],parts[3]
+        order=fetch_all_order_detail(kind,order_id)
+        if not order:
+            return await edit_admin_panel(
+                context,'Order not found.',
+                reply_markup=admin_result_keyboard(context))
+        keyboard,_=all_order_detail_keyboard(kind,order)
+        return await edit_admin_panel(
+            context,all_order_detail_text(kind,order),reply_markup=keyboard)
+    if len(parts)==5 and parts[1]=='set':
+        return await update_all_order_status(action,q,context)
+    await edit_admin_panel(
+        context,'Invalid order action.',
+        reply_markup=admin_result_keyboard(context))
+
+
 @admin_only
 async def order_stats(update,context):
+    counts={status:0 for status in ALL_ORDER_FILTERS if status!='all'}
+    revenue_minor=0
+    likes_delivered=0
     with db() as c:
-        rows=c.execute(
-            'SELECT status,COUNT(*) AS total FROM shop_orders GROUP BY status ORDER BY status'
-        ).fetchall()
-        total=c.execute('SELECT COUNT(*) FROM shop_orders').fetchone()[0]
-        paid=c.execute(
-            "SELECT COUNT(*) FROM shop_orders WHERE payment_status='PAID'").fetchone()[0]
-    lines=[f'{row["status"]}: {row["total"]}' for row in rows] or ['No shop orders yet.']
+        legacy_rows=c.execute(
+            'SELECT status,payment_status,price_minor,manual_likes '
+            'FROM autolike_orders').fetchall()
+        shop_rows=c.execute(
+            'SELECT status,payment_status,price_minor,likes '
+            'FROM shop_orders').fetchall()
+    for row in legacy_rows:
+        counts[normalized_order_status(row['status'],'legacy')]+=1
+        if (row['payment_status'] or '').lower() in {'paid','approved'}:
+            revenue_minor+=row['price_minor'] or 0
+        likes_delivered+=row['manual_likes'] or 0
+    for row in shop_rows:
+        counts[normalized_order_status(row['status'],'shop')]+=1
+        if (row['payment_status'] or '').upper()=='PAID':
+            revenue_minor+=row['price_minor'] or 0
+        if row['status'].upper()=='COMPLETED':
+            likes_delivered+=row['likes'] or 0
+    total=len(legacy_rows)+len(shop_rows)
     await update.effective_message.reply_text(
-        f'📊 SHOP ORDER STATS\nTotal: {total}\nPayments approved: {paid}\n\n'+'\n'.join(lines))
+        '📊 ALL-TIME ORDER STATISTICS\n\n'
+        f'Total Orders: {total}\n'
+        f'Pending Orders: {counts["pending"]}\n'
+        f'Processing Orders: {counts["processing"]}\n'
+        f'Completed Orders: {counts["completed"]}\n'
+        f'Cancelled Orders: {counts["cancelled"]}\n'
+        f'Failed Orders: {counts["failed"]}\n'
+        f'Total Confirmed Revenue: {format_price_minor(revenue_minor)}\n'
+        f'Total Likes Delivered: {likes_delivered:,}')
 
 
 SHOP_STATUS_TRANSITIONS={
@@ -2744,6 +3599,172 @@ async def update_likes(update, context):
     try: await context.bot.send_message(order['user_id'],notice)
     except Exception as e: log.warning('Progress notice failed for order %s: %s',order['id'],e)
     await update.message.reply_text('✅ Manual progress recorded. Buyer notice attempted; this bot does not deliver likes.')
+
+
+def parse_like_update_source(text):
+    if not re.search(
+            r'(?im)^\s*(?:\U0001f451\ufe0f?)?\s*PHANTOM AUTOLIKE SUCCESS\s*$',
+            text or ''):
+        return None
+    labels={
+        'player_name':'Player',
+        'ff_uid':'UID',
+        'region':'Region',
+        'before_likes':'Before Likes',
+        'after_likes':'After Likes',
+        'likes_given':'Likes Given',
+    }
+    found={}
+    for key,label in labels.items():
+        match=re.search(
+            rf'^\s*[^:\n]*\b{re.escape(label)}\s*:\s*(.*?)\s*$',
+            text or '',re.IGNORECASE|re.MULTILINE)
+        if not match:
+            return None
+        found[key]=match.group(1).strip()
+    if (not found['player_name'] or len(found['player_name'])>64
+            or not found['region'] or len(found['region'])>32
+            or not found['ff_uid'].isascii() or not found['ff_uid'].isdigit()
+            or not 6<=len(found['ff_uid'])<=20):
+        return None
+    for key in ('before_likes','after_likes','likes_given'):
+        raw=found[key].strip()
+        if (not raw.isascii()
+                or not re.fullmatch(r'\+?(?:\d+|\d{1,3}(?:,\d{3})+)',raw)):
+            return None
+        found[key]=int(raw.replace(',','').lstrip('+'))
+    if (found['before_likes']<0 or found['after_likes']<found['before_likes']
+            or found['likes_given']<=0):
+        return None
+    return found
+
+
+async def handle_like_success_report(update,context):
+    message=update.effective_message
+    source=parse_like_update_source(message.text or message.caption or '')
+    if not source:
+        return False
+    with db() as c:
+        account=c.execute(
+            'SELECT * FROM ff_accounts WHERE ff_uid=?',(source['ff_uid'],)).fetchone()
+        if not account:
+            await message.reply_text(
+                f"⚠️ UID {source['ff_uid']} is not registered. No report was created.")
+            return True
+        order=c.execute(
+            "SELECT * FROM autolike_orders WHERE ff_uid=? "
+            "AND status IN ('pending','in_progress') ORDER BY id DESC LIMIT 1",
+            (source['ff_uid'],)).fetchone()
+        if not order:
+            await message.reply_text(
+                f"⚠️ No active AutoLike order exists for UID {source['ff_uid']}.")
+            return True
+        target=order['target_likes']
+        progress_likes=min(target,order['manual_likes']+source['likes_given'])
+        remaining=max(target-progress_likes,0)
+        progress=round(progress_likes*100/target,1)
+        player_name=account['player_name'] or source['player_name']
+        region=source['region'] or account['region'] or '—'
+        ff_level=account['ff_level'] or order['ff_level'] or '—'
+        report_template=setting(
+            'like_update_template_active',DEFAULT_LIKE_UPDATE_TEMPLATE)
+        report=render_template(report_template,{
+            'player_name':player_name,
+            'ff_uid':source['ff_uid'],
+            'region':region,
+            'ff_level':str(ff_level),
+            'before_likes':f"{source['before_likes']:,}",
+            'after_likes':f"{source['after_likes']:,}",
+            'likes_given':f"{source['likes_given']:,}",
+            'target_likes':f'{target:,}',
+            'progress':f'{progress:g}',
+            'remaining':f'{remaining:,}',
+        })
+        report_id=uuid.uuid4().hex[:12].upper()
+        c.execute(
+            "UPDATE autolike_orders SET manual_likes=?,status='in_progress' "
+            "WHERE id=? AND status IN ('pending','in_progress')",
+            (progress_likes,order['id']))
+        c.execute(
+            'INSERT INTO order_events(order_id,event_type,details,created_by,created_at) '
+            'VALUES(?,?,?,?,?)',
+            (order['id'],'automatic_like_update',
+             f"Source reported +{source['likes_given']}; progress "
+             f"{progress_likes}/{target}; remaining {remaining}",
+             update.effective_user.id,now()))
+        c.execute(
+            'INSERT INTO like_update_reports('
+            'report_id,order_id,ff_uid,admin_id,user_id,report_text,created_at) '
+            'VALUES(?,?,?,?,?,?,?)',
+            (report_id,order['id'],source['ff_uid'],update.effective_user.id,
+             account['user_id'],report,now()))
+    keyboard=InlineKeyboardMarkup([
+        [InlineKeyboardButton(
+            '👤 Send to Customer',
+            callback_data=f'like_report:customer:{report_id}',
+            style=KeyboardButtonStyle.SUCCESS)],
+        [InlineKeyboardButton(
+            '📢 Forward to Group',
+            callback_data=f'like_report:group:{report_id}',
+            style=KeyboardButtonStyle.PRIMARY)],
+        [InlineKeyboardButton(
+            '🚀 Send to Both',
+            callback_data=f'like_report:both:{report_id}',
+            style=KeyboardButtonStyle.SUCCESS)],
+    ])
+    await message.reply_text(report,reply_markup=keyboard)
+    return True
+
+
+async def deliver_like_update_report(q,context):
+    parts=q.data.split(':')
+    if len(parts)!=3 or parts[1] not in {'customer','group','both'}:
+        return await q.answer('Invalid report delivery action.',show_alert=True)
+    with db() as c:
+        report=c.execute(
+            'SELECT * FROM like_update_reports WHERE report_id=?',
+            (parts[2],)).fetchone()
+    if not report:
+        return await q.answer('Report not found.',show_alert=True)
+    action=parts[1]
+    sent=[]
+    failures=[]
+    if action in {'customer','both'}:
+        if report['customer_sent']:
+            sent.append('customer already received it')
+        else:
+            try:
+                await context.bot.send_message(report['user_id'],report['report_text'])
+            except TelegramError:
+                log.exception('Could not send like update to customer, report %s',parts[2])
+                failures.append('customer delivery failed')
+            else:
+                with db() as c:
+                    c.execute(
+                        'UPDATE like_update_reports SET customer_sent=1 WHERE report_id=?',
+                        (parts[2],))
+                sent.append('customer notified')
+    if action in {'group','both'}:
+        if report['group_sent']:
+            sent.append('group already received it')
+        elif not channel_id():
+            failures.append('group/channel is not configured')
+        else:
+            try:
+                await context.bot.send_message(channel_id(),report['report_text'])
+            except TelegramError:
+                log.exception('Could not forward like update to configured channel, report %s',parts[2])
+                failures.append('group delivery failed')
+            else:
+                with db() as c:
+                    c.execute(
+                        'UPDATE like_update_reports SET group_sent=1 WHERE report_id=?',
+                        (parts[2],))
+                sent.append('group notified')
+    result='; '.join(sent+failures) or 'Nothing was sent.'
+    await q.answer(
+        result[:190],
+        show_alert=bool(failures and not sent))
 
 
 @admin_only
@@ -3439,6 +4460,7 @@ ADMIN_COMMAND_HANDLERS = {
     'pricelist': price_list_admin, 'pendingorders': pending_order_requests,
     'setlikeprice': set_like_price, 'addpackage': add_package,
     'delpackage': delete_package, 'shopprices': shop_prices,
+    'allorders': all_orders, 'allorderinfo': all_order_info,
     'orders': shop_orders, 'pending': payment_orders_pending,
     'orderstats': order_stats, 'orderinfo': order_info,
     'setorderstatus': set_order_status_command,
@@ -3451,6 +4473,8 @@ ADMIN_COMMAND_HANDLERS = {
     'orderstatus': order_status,
     'addemojipack': add_emoji_pack, 'listemojipacks': list_emoji_packs,
     'setmessage': set_message, 'senduid': send_uid, 'forwarduid': forward_uid,
+    'registrationtemplate': registration_template_menu,
+    'likeupdatetemplate': like_update_template_menu,
     'setchannel': set_channel, 'channelinfo': channel_info, 'testchannel': test_channel,
     'broadcast': broadcast, 'send': send_user, 'stats': stats, 'users': users,
     'tickets': tickets, 'history': history, 'backup': backup, 'forward': forward_channel,
