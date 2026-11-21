@@ -72,6 +72,17 @@ ADMIN COMMANDS
 /removeprice DAYS
 /pricelist
 /pendingorders
+/setlikeprice LIKES PRICE_IN_RUPEES
+/addpackage LIKES PRICE_IN_RUPEES
+/delpackage LIKES
+/shopprices
+/orders
+/pending
+/orderstats
+/orderinfo ORDER_ID
+/setorderstatus ORDER_ID PROCESSING|COMPLETED|CANCELLED
+/paymenthistory [pending|approved|rejected|all]
+/paymentsettings
 /setupi UPI_ID
 /showupi
 /removeupi
@@ -112,9 +123,45 @@ ADMIN COMMANDS
 /backup
 /myorders
 
+LIKES-BASED SHOP AND MANUAL PAYMENTS
+------------------------------------
+- `/buy` and the BUY AUTOLIKE button open the likes-based shop. The customer
+  chooses a package, enters a 6–20 digit UID, reviews the current database
+  price, and confirms before any order/payment record is created.
+- Default shop packages are 1K/2K/3K/4K/5K/10K likes at ₹50/₹90/₹140/₹190/
+  ₹240/₹490. Shop prices are stored separately from the legacy duration-based
+  packages and are seeded only once; the existing `/setprice DAYS AMOUNT` and
+  `/prices` behavior for duration plans is preserved.
+- Admins can add or edit a shop package using `/addpackage LIKES AMOUNT` or
+  `/setlikeprice LIKES AMOUNT`; `/delpackage LIKES` removes one.
+  Admin Panel > PAYMENT & PRICING has package, UPI, QR, pending proof, and
+  payment-history controls. A custom price immediately updates `/buy`.
+- Configure UPI using `/setupi UPI_ID`. For a QR, send a photo to the bot and
+  reply to it with `/setscanner`, or use the admin panel and upload the photo
+  when prompted. QR and UPI settings are saved in SQLite. Orders snapshot their
+  price, UPI ID, and QR file ID, so later changes do not modify existing orders.
+- After confirmation, the bot creates a unique `PH-XXXXXXXX` order, displays
+  the QR, UPI details, an order-specific `upi://pay` intent, and a compulsory
+  screenshot-upload button. UPI intent opening depends on the customer's
+  Telegram client/device and installed UPI apps; use the displayed UPI ID and
+  QR if a client does not open the intent.
+- A screenshot changes the order to PAYMENT_PENDING and is sent as a photo to
+  admins with approval/rejection buttons. Screenshots are not payment proof by
+  themselves: only an authorized admin can approve. Approval marks payment PAID
+  and order PROCESSING; it does not claim that likes have been delivered.
+- `/pendingpayments` retries sending outstanding payment proofs;
+  `/paymenthistory [pending|approved|rejected|all]` filters shop payments;
+  `/orders`, `/orderstats`, and `/orderinfo ORDER_ID` inspect shop orders.
+  `/setorderstatus ORDER_ID PROCESSING|COMPLETED|CANCELLED` only permits safe
+  forward status transitions and notifies the buyer. Customers can resume
+  screenshot submission from `/myorders` after a bot restart.
+- The new shop tables are created without deleting or resetting existing
+  tables, UID links, duration orders, settings, or other bot data. No message
+  auto-deletion is implemented.
+
 CUSTOMER DYNAMIC AUTO-LIKE PRICING
 ----------------------------------
-- The user dashboard's Order Likes button shows the AUTOLIKE PRICE LIST and
+- The legacy duration-plan Order Likes button shows the AUTOLIKE PRICE LIST and
   one full-width, colored button per configured duration package.
 - Default packages are 7/15/30/60/90 days at ₹50/₹90/₹150/₹280/₹400.
   Each package is 220 likes/day. `/prices` displays the current list.
