@@ -72,6 +72,13 @@ ADMIN COMMANDS
 /removeprice DAYS
 /pricelist
 /pendingorders
+/setupi UPI_ID
+/showupi
+/removeupi
+/setscanner (reply to a QR photo)
+/showscanner
+/removescanner
+/pendingpayments
 /addadmin USER_ID
 /removeadmin USER_ID
 /listadmins
@@ -116,9 +123,25 @@ CUSTOMER DYNAMIC AUTO-LIKE PRICING
   `/removeprice DAYS` removes a duration; `/pricelist` shows current prices.
 - A buyer selects a package, enters an FF UID already linked to their Telegram
   account by an admin, reviews the total price, and confirms the request.
-  Admins can accept or reject requests from the notification or `/pendingorders`.
-- Prices and order requests are stored in SQLite. The bot does not collect
-  payments or automatically deliver/verify Free Fire likes.
+  The bot then displays the configured UPI ID and QR, and requires a payment
+  screenshot before admins can approve or reject payment.
+- Prices, order requests, payment settings, and screenshot file IDs are stored
+  in SQLite. Each order snapshots its amount, UPI ID, and QR so later admin
+  changes only affect future orders. Screenshot images are not automatically
+  verified; only an admin's approval marks an order paid. Likes are not
+  automatically delivered or verified.
+
+PAYMENT SETUP
+-------------
+- Set or change the UPI handle with `/setupi phantom@upi`; use `/showupi` to
+  view it or `/removeupi` to remove it. Only admins can use these commands.
+- To save a QR, send the QR image to the bot, reply to that image with
+  `/setscanner`. `/showscanner` previews the saved QR and `/removescanner`
+  removes it. A bad or non-photo reply does not replace the saved image.
+- Configure both a UPI ID and QR before customers check out. Customer orders
+  remain unpaid until a buyer uploads a screenshot and an admin presses
+  APPROVE PAYMENT. Use `/pendingpayments` to resend any proofs awaiting review.
+- The database stores Telegram's photo `file_id`, not a local QR file path.
 
 ADMIN ACCESS AND DASHBOARD
 --------------------------

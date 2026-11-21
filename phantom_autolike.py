@@ -61,20 +61,35 @@ def init_db():
         CREATE TABLE IF NOT EXISTS ff_accounts(ff_uid TEXT PRIMARY KEY, user_id INTEGER NOT NULL, player_name TEXT, created_at TEXT);
         CREATE TABLE IF NOT EXISTS emoji_packs(id INTEGER PRIMARY KEY AUTOINCREMENT, pack_link TEXT UNIQUE, pack_name TEXT, emoji_map TEXT, added_at TEXT);
         CREATE TABLE IF NOT EXISTS message_templates(id INTEGER PRIMARY KEY CHECK(id=1), content TEXT, entities TEXT, media_type TEXT, media_id TEXT, updated_at TEXT);
-        CREATE TABLE IF NOT EXISTS autolike_orders(id INTEGER PRIMARY KEY AUTOINCREMENT, ff_uid TEXT, user_id INTEGER, player_name TEXT, target_likes INTEGER, manual_likes INTEGER NOT NULL DEFAULT 0, status TEXT DEFAULT 'pending', created_at TEXT);
+        CREATE TABLE IF NOT EXISTS autolike_orders(id INTEGER PRIMARY KEY AUTOINCREMENT, ff_uid TEXT, user_id INTEGER, player_name TEXT, target_likes INTEGER, manual_likes INTEGER NOT NULL DEFAULT 0, status TEXT DEFAULT 'pending', created_at TEXT, payment_status TEXT NOT NULL DEFAULT 'not_required');
         CREATE TABLE IF NOT EXISTS order_events(id INTEGER PRIMARY KEY AUTOINCREMENT, order_id INTEGER NOT NULL, event_type TEXT NOT NULL, details TEXT NOT NULL, created_by INTEGER NOT NULL, created_at TEXT NOT NULL);
         CREATE TABLE IF NOT EXISTS like_prices(likes INTEGER PRIMARY KEY, price_minor INTEGER NOT NULL, updated_by INTEGER NOT NULL, updated_at TEXT NOT NULL);
         CREATE TABLE IF NOT EXISTS customer_order_requests(id INTEGER PRIMARY KEY AUTOINCREMENT, user_id INTEGER NOT NULL, ff_uid TEXT NOT NULL, target_likes INTEGER NOT NULL, price_minor INTEGER NOT NULL, status TEXT NOT NULL DEFAULT 'pending', created_at TEXT NOT NULL, order_id INTEGER);
         CREATE TABLE IF NOT EXISTS duration_package_prices(days INTEGER PRIMARY KEY, price_minor INTEGER NOT NULL, updated_by INTEGER NOT NULL, updated_at TEXT NOT NULL);
-        CREATE TABLE IF NOT EXISTS duration_order_requests(id INTEGER PRIMARY KEY AUTOINCREMENT, user_id INTEGER NOT NULL, ff_uid TEXT NOT NULL, duration_days INTEGER NOT NULL, likes_per_day INTEGER NOT NULL, target_likes INTEGER NOT NULL, price_minor INTEGER NOT NULL, status TEXT NOT NULL DEFAULT 'pending', created_at TEXT NOT NULL, order_id INTEGER);
+        CREATE TABLE IF NOT EXISTS duration_order_requests(id INTEGER PRIMARY KEY AUTOINCREMENT, user_id INTEGER NOT NULL, ff_uid TEXT NOT NULL, duration_days INTEGER NOT NULL, likes_per_day INTEGER NOT NULL, target_likes INTEGER NOT NULL, price_minor INTEGER NOT NULL, status TEXT NOT NULL DEFAULT 'pending', created_at TEXT NOT NULL, order_id INTEGER, payment_status TEXT NOT NULL DEFAULT 'not_started', payment_upi_id TEXT, payment_qr_file_id TEXT, payment_proof_file_id TEXT, payment_submitted_at TEXT, payment_reviewed_at TEXT, payment_reviewed_by INTEGER);
         ''')
         order_columns = {row['name'] for row in c.execute('PRAGMA table_info(autolike_orders)')}
-        if 'manual_likes' not in order_columns:
-            c.execute('ALTER TABLE autolike_orders ADD COLUMN manual_likes INTEGER NOT NULL DEFAULT 0')
-        if 'duration_days' not in order_columns:
-            c.execute('ALTER TABLE autolike_orders ADD COLUMN duration_days INTEGER')
-        if 'price_minor' not in order_columns:
-            c.execute('ALTER TABLE autolike_orders ADD COLUMN price_minor INTEGER')
+        for column, definition in (
+                ('manual_likes', 'INTEGER NOT NULL DEFAULT 0'),
+                ('duration_days', 'INTEGER'),
+                ('price_minor', 'INTEGER'),
+                ('payment_status', "TEXT NOT NULL DEFAULT 'not_required'")):
+            if column not in order_columns:
+                c.execute(f'ALTER TABLE autolike_orders ADD COLUMN {column} {definition}')
+        request_columns = {
+            row['name'] for row in c.execute('PRAGMA table_info(duration_order_requests)')
+        }
+        for column, definition in (
+                ('payment_status', "TEXT NOT NULL DEFAULT 'not_started'"),
+                ('payment_upi_id', 'TEXT'),
+                ('payment_qr_file_id', 'TEXT'),
+                ('payment_proof_file_id', 'TEXT'),
+                ('payment_submitted_at', 'TEXT'),
+                ('payment_reviewed_at', 'TEXT'),
+                ('payment_reviewed_by', 'INTEGER')):
+            if column not in request_columns:
+                c.execute(
+                    f'ALTER TABLE duration_order_requests ADD COLUMN {column} {definition}')
         if not c.execute(
                 "SELECT 1 FROM settings WHERE key='duration_packages_seeded'").fetchone():
             for days, price_minor in DEFAULT_DURATION_PACKAGES:
@@ -227,7 +242,8 @@ def membership_keyboard(link):
 async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
     for key in (
             'awaiting_order_uid','awaiting_order_confirmation','order_likes',
-            'order_days','order_price_minor','order_uid'):
+            'order_days','order_price_minor','order_uid',
+            'awaiting_payment_proof_request_id'):
         context.user_data.pop(key,None)
     upsert_user(update.effective_user)
     membership = True
@@ -307,10 +323,15 @@ async def admin_panel_callbacks(update: Update, context: ContextTypes.DEFAULT_TY
 
 async def callbacks(update: Update, context: ContextTypes.DEFAULT_TYPE):
     q=update.callback_query
-    if q.data.startswith(('orderreq:','durationreq:')) and not is_admin(q.from_user.id):
+    if q.data.startswith(
+            ('orderreq:','durationreq:','payment:approve:','payment:reject:')) \
+            and not is_admin(q.from_user.id):
         await q.answer('Admin only.',show_alert=True)
         return
-    await q.answer()
+    payment_review_action=q.data.startswith(
+        ('payment:approve:','payment:reject:'))
+    if not payment_review_action:
+        await q.answer()
     if q.data=='order:menu':
         await show_order_packages(q.message)
     elif q.data.startswith('order:package:'):
@@ -331,6 +352,10 @@ async def callbacks(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await handle_order_request_action(q,context)
     elif q.data.startswith('durationreq:'):
         await handle_duration_order_action(q,context)
+    elif q.data.startswith('payment:upload:'):
+        await begin_payment_proof_upload(q,context)
+    elif q.data.startswith(('payment:approve:','payment:reject:')):
+        await handle_payment_review_action(q,context)
     elif q.data=='myorders':
         await send_my_orders(q.message, q.from_user.id)
     elif q.data=='verify_join':
@@ -435,7 +460,9 @@ async def select_order_package(q,context):
             'SELECT price_minor FROM duration_package_prices WHERE days=?',(days,)).fetchone()
     if not row:
         return await show_order_packages(q.message)
-    for key in ('awaiting_order_confirmation','order_likes','order_days','order_uid'):
+    for key in (
+            'awaiting_order_confirmation','order_likes','order_days','order_uid',
+            'awaiting_payment_proof_request_id'):
         context.user_data.pop(key,None)
     context.user_data['awaiting_order_uid']=True
     context.user_data['order_days']=days
@@ -515,49 +542,324 @@ async def submit_duration_order_request(q,context):
         return await q.message.edit_text(
             'This UID is no longer linked to your account. No order was created; contact an admin.',
             reply_markup=main_keyboard(user.id))
+    upi_id=setting('upi_id').strip()
+    qr_file_id=setting('payment_qr_file_id').strip()
+    if not upi_id or not qr_file_id:
+        return await q.message.edit_text(
+            'Payment setup is incomplete, so no order was created. Please contact an admin '
+            'and try again after UPI details and the payment QR are configured.',
+            reply_markup=InlineKeyboardMarkup([[
+                InlineKeyboardButton(
+                    '🔄 Try again',callback_data='order:confirm',
+                    style=KeyboardButtonStyle.PRIMARY),
+                InlineKeyboardButton(
+                    '❌ Cancel',callback_data='order:cancel',
+                    style=KeyboardButtonStyle.DANGER),
+            ]]))
     total_likes=days*220
     with db() as c:
         cur=c.execute(
-            'INSERT INTO duration_order_requests(user_id,ff_uid,duration_days,likes_per_day,target_likes,price_minor,created_at) VALUES(?,?,?,?,?,?,?)',
-            (user.id,uid,days,220,total_likes,price_minor,now()))
+            "INSERT INTO duration_order_requests(user_id,ff_uid,duration_days,likes_per_day,target_likes,price_minor,status,created_at,payment_status,payment_upi_id,payment_qr_file_id) "
+            "VALUES(?,?,?,?,?,?,'awaiting_payment',?,'awaiting_screenshot',?,?)",
+            (user.id,uid,days,220,total_likes,price_minor,now(),upi_id,qr_file_id))
         request_id=cur.lastrowid
+        order=c.execute(
+            "INSERT INTO autolike_orders(ff_uid,user_id,player_name,target_likes,duration_days,price_minor,status,created_at,payment_status) "
+            "VALUES(?,?,?,?,?,?,'awaiting_payment',?,'unpaid')",
+            (uid,user.id,registered['player_name'],total_likes,days,price_minor,now()))
+        order_id=order.lastrowid
+        c.execute(
+            'UPDATE duration_order_requests SET order_id=? WHERE id=?',
+            (order_id,request_id))
+        c.execute(
+            'INSERT INTO order_events(order_id,event_type,details,created_by,created_at) VALUES(?,?,?,?,?)',
+            (order_id,'payment_requested',
+             f'Customer requested {days} days at {format_price_minor(price_minor)}; payment not yet approved.',
+             user.id,now()))
     for key in ('awaiting_order_confirmation','order_days','order_price_minor','order_uid'):
         context.user_data.pop(key,None)
-    keyboard=InlineKeyboardMarkup([[
+    payment_text=(
+        '💳 PAYMENT DETAILS\n\n'
+        f'🆔 Order ID: {order_id}\n'
+        f'📦 Package: {days} Days\n'
+        f'💰 Amount: {format_price_minor(price_minor)}\n\n'
+        f'🏦 UPI ID: {upi_id}\n\n'
+        '📸 Scan the QR below to make payment. After paying, tap the button and upload '
+        'your payment screenshot as a photo. An admin must approve it before the order '
+        'is marked paid.')
+    upload_button=InlineKeyboardMarkup([[
         InlineKeyboardButton(
-            '✅ Accept order',
-            callback_data=f'durationreq:accept:{request_id}',
+            '📤 Upload Payment Screenshot',
+            callback_data=f'payment:upload:{request_id}',
+            style=KeyboardButtonStyle.SUCCESS)
+    ]])
+    try:
+        await q.message.reply_photo(
+            photo=qr_file_id,caption=payment_text,reply_markup=upload_button)
+    except TelegramError:
+        log.exception('Could not send payment QR for order %s',order_id)
+        try:
+            await q.message.reply_text(
+                payment_text + '\n\n⚠️ The QR could not be displayed; use the UPI ID above.',
+                reply_markup=upload_button)
+        except TelegramError:
+            log.exception('Could not send payment instructions for order %s',order_id)
+            await q.message.edit_text(
+                f'Order #{order_id} was created, but payment instructions could not be sent. '
+                'Please contact support before paying.',
+                reply_markup=main_keyboard(user.id))
+            return
+    await q.message.edit_text(
+        f'✅ Order #{order_id} created. Complete payment using the details below, '
+        'then upload the screenshot for admin approval.',
+        reply_markup=main_keyboard(user.id))
+
+
+async def begin_payment_proof_upload(q,context):
+    try:
+        request_id=int(q.data.rsplit(':',1)[1])
+    except (ValueError,IndexError):
+        return await q.message.reply_text('Invalid payment order. Open /myorders and try again.')
+    with db() as c:
+        request=c.execute(
+            'SELECT id,order_id,user_id,status,payment_status '
+            'FROM duration_order_requests WHERE id=?',(request_id,)).fetchone()
+    if not request or request['user_id']!=q.from_user.id:
+        return await q.message.reply_text('This payment order does not belong to your account.')
+    if request['status']!='awaiting_payment' or request['payment_status']!='awaiting_screenshot':
+        return await q.message.reply_text(
+            'This order is not waiting for a payment screenshot. Check /myorders for its status.')
+    context.user_data['awaiting_payment_proof_request_id']=request_id
+    await q.message.reply_text(
+        f'📤 Upload the payment screenshot for Order #{request["order_id"]} as a photo. '
+        'The order will remain unpaid until an admin approves the proof.')
+
+
+def payment_review_caption(request):
+    return (
+        f'💳 PAYMENT PROOF — Order ID: {request["order_id"]}\n'
+        f'Customer Telegram ID: {request["user_id"]}\n'
+        f'Free Fire UID: {request["ff_uid"]}\n'
+        f'Package: {request["duration_days"]} Days · '
+        f'{request["likes_per_day"]} Likes/Day\n'
+        f'Payment amount: {format_price_minor(request["price_minor"])}')
+
+
+def payment_review_keyboard(request_id):
+    return InlineKeyboardMarkup([[
+        InlineKeyboardButton(
+            '✅ APPROVE PAYMENT',
+            callback_data=f'payment:approve:{request_id}',
             style=KeyboardButtonStyle.SUCCESS),
         InlineKeyboardButton(
-            '❌ Reject',
-            callback_data=f'durationreq:reject:{request_id}',
+            '❌ REJECT PAYMENT',
+            callback_data=f'payment:reject:{request_id}',
             style=KeyboardButtonStyle.DANGER),
     ]])
-    notice=(
-        f'🧾 AUTOLIKE ORDER REQUEST #{request_id}\n'
-        f'User ID: {user.id}\nFF UID: {uid}\n'
-        f'Player: {registered["player_name"] or "Not set"}\n'
-        f'Package: {days} Days • 220 Likes/Day\n'
-        f'Total target: {total_likes:,} likes\n'
-        f'Final price: {format_price_minor(price_minor)}\n'
-        'Status: pending admin review.')
-    notified=False
+
+
+async def handle_customer_payment_proof(update,context):
+    message=update.effective_message
+    request_id=context.user_data.get('awaiting_payment_proof_request_id')
+    if not message or not isinstance(request_id,int):
+        return
+    if not message.photo:
+        await message.reply_text('Payment proof is required. Please upload the screenshot as a photo.')
+        return
+    proof_file_id=message.photo[-1].file_id
+    stale=False
+    with db() as c:
+        request=c.execute(
+            'SELECT * FROM duration_order_requests WHERE id=? AND user_id=?',
+            (request_id,update.effective_user.id)).fetchone()
+        if (
+            not request
+            or request['status']!='awaiting_payment'
+            or request['payment_status']!='awaiting_screenshot'
+            or not request['order_id']
+        ):
+            stale=True
+        else:
+            order_update=c.execute(
+                "UPDATE autolike_orders SET status='payment_review',payment_status='under_review' "
+                "WHERE id=? AND user_id=? AND status='awaiting_payment' AND payment_status='unpaid'",
+                (request['order_id'],update.effective_user.id))
+            if order_update.rowcount!=1:
+                stale=True
+            else:
+                request_update=c.execute(
+                    "UPDATE duration_order_requests SET status='payment_review',"
+                    "payment_status='under_review',payment_proof_file_id=?,payment_submitted_at=? "
+                    "WHERE id=? AND user_id=? AND status='awaiting_payment' "
+                    "AND payment_status='awaiting_screenshot'",
+                    (proof_file_id,now(),request_id,update.effective_user.id))
+                if request_update.rowcount!=1:
+                    raise RuntimeError(
+                        f'Payment request {request_id} changed while saving proof.')
+                c.execute(
+                    'INSERT INTO order_events(order_id,event_type,details,created_by,created_at) '
+                    'VALUES(?,?,?,?,?)',
+                    (request['order_id'],'payment_submitted',
+                     'Customer submitted a screenshot; admin approval is required.',
+                     update.effective_user.id,now()))
+                request=dict(request)
+                request['payment_proof_file_id']=proof_file_id
+    context.user_data.pop('awaiting_payment_proof_request_id',None)
+    if stale:
+        await message.reply_text(
+            'This order is no longer waiting for a screenshot. Check /myorders for its status.')
+        return
+    caption=payment_review_caption(request)
+    keyboard=payment_review_keyboard(request_id)
+    notified=0
     for admin_id in sorted(all_admin_ids()):
         try:
-            await context.bot.send_message(admin_id,notice,reply_markup=keyboard)
-            notified=True
+            await context.bot.send_photo(
+                chat_id=admin_id,
+                photo=proof_file_id,
+                caption=caption,
+                reply_markup=keyboard)
+            notified+=1
         except TelegramError:
-            log.exception('Could not notify admin %s about duration order request %s',admin_id,request_id)
+            log.exception(
+                'Could not notify admin %s about payment for order %s',
+                admin_id,request['order_id'])
     if notified:
-        text=(
-            f'✅ Order request #{request_id} sent to the admins.\n'
-            f'{days} Days · 220 Likes/Day · {format_price_minor(price_minor)}\n'
-            'Wait for an admin to accept or reject. Likes are not automatically delivered.')
+        await message.reply_text(
+            f'✅ Screenshot received for Order #{request["order_id"]}. '
+            'It is awaiting admin approval; the order is not marked paid yet.')
     else:
-        text=(
-            f'Order request #{request_id} was saved, but admin notification failed. '
-            'Please contact support. No payment or likes were processed.')
-    await q.message.edit_text(text,reply_markup=main_keyboard(user.id))
+        await message.reply_text(
+            f'⚠️ Screenshot saved for Order #{request["order_id"]}, but admin notification '
+            'failed. Please contact support. An admin can retrieve it with /pendingpayments.')
+
+
+@admin_only
+async def pending_payments(update,context):
+    with db() as c:
+        rows=c.execute(
+            "SELECT id,order_id,user_id,ff_uid,duration_days,likes_per_day,price_minor,"
+            "payment_proof_file_id FROM duration_order_requests "
+            "WHERE status='payment_review' AND payment_status='under_review' "
+            "ORDER BY payment_submitted_at LIMIT 20").fetchall()
+    if not rows:
+        return await update.message.reply_text('There are no payment proofs awaiting review.')
+    sent=0
+    failed=0
+    for request in rows:
+        try:
+            await context.bot.send_photo(
+                chat_id=update.effective_chat.id,
+                photo=request['payment_proof_file_id'],
+                caption=payment_review_caption(request),
+                reply_markup=payment_review_keyboard(request['id']))
+            sent+=1
+        except TelegramError:
+            failed+=1
+            log.exception(
+                'Could not resend pending payment proof for order %s',
+                request['order_id'])
+    await update.message.reply_text(
+        f'Pending payment proofs: {len(rows)}\nSent: {sent}\nFailed: {failed}')
+
+
+async def finish_payment_review_message(q,text,reply_markup=None):
+    caption=(q.message.caption or '').strip()
+    updated=(caption+'\n\n'+text).strip()
+    try:
+        await q.message.edit_caption(
+            caption=updated[:1024],reply_markup=reply_markup)
+    except TelegramError:
+        log.exception('Could not update payment review message for callback %s',q.data)
+
+
+async def handle_payment_review_action(q,context):
+    parts=q.data.split(':')
+    if len(parts)!=3 or parts[1] not in {'approve','reject'} or not parts[2].isdigit():
+        await q.answer('Invalid payment action.',show_alert=True)
+        await finish_payment_review_message(q,'⚠️ Invalid payment action.')
+        return
+    action=parts[1]
+    request_id=int(parts[2])
+    result=None
+    request=None
+    order_id=None
+    with db() as c:
+        request=c.execute(
+            'SELECT * FROM duration_order_requests WHERE id=?',(request_id,)).fetchone()
+        if (
+            not request
+            or request['status']!='payment_review'
+            or request['payment_status']!='under_review'
+        ):
+            result='This payment was already reviewed or no longer exists.'
+        else:
+            order_id=request['order_id']
+            order=c.execute(
+                'SELECT id,status,payment_status FROM autolike_orders '
+                'WHERE id=? AND user_id=?',(order_id,request['user_id'])).fetchone()
+            registered=c.execute(
+                'SELECT user_id FROM ff_accounts WHERE ff_uid=?',
+                (request['ff_uid'],)).fetchone()
+            if not order or order['status']!='payment_review' or order['payment_status']!='under_review':
+                result='The linked order is not awaiting payment review.'
+            elif action=='approve' and (
+                    not registered or registered['user_id']!=request['user_id']):
+                result='Payment was not approved: the FF UID is no longer linked to this buyer.'
+            else:
+                payment_status='paid' if action=='approve' else 'rejected'
+                request_status='accepted' if action=='approve' else 'rejected'
+                order_status='pending' if action=='approve' else 'payment_rejected'
+                updated=c.execute(
+                    'UPDATE duration_order_requests SET status=?,payment_status=?,'
+                    'payment_reviewed_at=?,payment_reviewed_by=? '
+                    "WHERE id=? AND status='payment_review' AND payment_status='under_review'",
+                    (request_status,payment_status,now(),q.from_user.id,request_id))
+                if updated.rowcount!=1:
+                    result='This payment was already reviewed.'
+                else:
+                    order_updated=c.execute(
+                        'UPDATE autolike_orders SET status=?,payment_status=? '
+                        "WHERE id=? AND status='payment_review' AND payment_status='under_review'",
+                        (order_status,payment_status,order_id))
+                    if order_updated.rowcount!=1:
+                        raise RuntimeError(
+                            f'Payment order {order_id} changed during admin review.')
+                    c.execute(
+                        'INSERT INTO order_events(order_id,event_type,details,created_by,created_at) '
+                        'VALUES(?,?,?,?,?)',
+                        (order_id,'payment_'+action,
+                         f'Admin {q.from_user.id} {action}d the submitted payment proof.',
+                         q.from_user.id,now()))
+                    result='approved' if action=='approve' else 'rejected'
+    if result not in {'approved','rejected'}:
+        await q.answer(result or 'Payment action failed.',show_alert=True)
+        keep_review_buttons=(
+            'no longer linked' in (result or '')
+            or 'not awaiting payment review' in (result or '')
+        )
+        await finish_payment_review_message(
+            q,'⚠️ '+(result or 'Payment action failed.'),
+            reply_markup=payment_review_keyboard(request_id) if keep_review_buttons else None)
+        return
+    if action=='approve':
+        customer_notice=(
+            f'✅ Payment approved for Order #{order_id}. The order is now registered as pending. '
+            'Likes are not automatically delivered or verified.')
+        admin_notice=f'✅ Payment approved for Order #{order_id}. Order is pending manual fulfillment.'
+    else:
+        customer_notice=(
+            f'❌ Payment proof for Order #{order_id} was rejected by an admin. '
+            'Please contact support; the order was not marked paid.')
+        admin_notice=f'❌ Payment rejected for Order #{order_id}.'
+    try:
+        await context.bot.send_message(request['user_id'],customer_notice)
+        admin_notice+=' Buyer notified.'
+    except TelegramError:
+        log.exception('Could not notify customer about payment review for order %s',order_id)
+        admin_notice+=' Buyer notification failed.'
+    await q.answer('Payment '+result+'.')
+    await finish_payment_review_message(q,admin_notice)
 
 
 async def finish_order_request_message(q,context,text):
@@ -831,6 +1133,9 @@ async def handle_message(update, context):
     if context.user_data.get('awaiting_order_uid'):
         await handle_customer_order_uid(update,context)
         return
+    if context.user_data.get('awaiting_payment_proof_request_id'):
+        await handle_customer_payment_proof(update,context)
+        return
     if is_admin(user.id):
         if await handle_admin_broadcast_input(update,context):
             return
@@ -922,6 +1227,13 @@ def admin_help_text():
         'removeprice': 'DAYS — Remove a duration package.',
         'pricelist': '— Show configured package prices (admin only).',
         'pendingorders': '— Review and accept/reject customer AutoLike requests.',
+        'setupi': 'UPI_ID — Set the UPI handle used for future checkouts.',
+        'showupi': '— Show the configured UPI ID.',
+        'removeupi': '— Remove the configured UPI ID.',
+        'setscanner': '— Reply to a payment QR photo to save or replace it.',
+        'showscanner': '— Preview the saved payment QR.',
+        'removescanner': '— Remove the saved payment QR.',
+        'pendingpayments': '— Resend payment proofs awaiting admin review.',
         'setautolike': 'FF_UID LIKES USER_TG_ID PLAYER_NAME — Record an order.',
         'updatelikes': 'FF_UID LIKES — Record admin-reported progress.',
         'completeautolike': 'FF_UID — Manually mark an order complete.',
@@ -1044,6 +1356,15 @@ ADMIN_PANEL_CATEGORIES = {
         ('🗑️ Remove price', 'removeprice'),
         ('🧾 Customer requests', 'pendingorders'),
     ),
+    'payments': (
+        ('💳 Set UPI ID', 'setupi'),
+        ('ℹ️ Show UPI ID', 'showupi'),
+        ('🗑️ Remove UPI ID', 'removeupi'),
+        ('📸 Set payment QR', 'setscanner'),
+        ('👁️ Preview QR', 'showscanner'),
+        ('🗑️ Remove QR', 'removescanner'),
+        ('🧾 Pending payments', 'pendingpayments'),
+    ),
 }
 
 OWNER_PANEL_COMMANDS = (
@@ -1073,12 +1394,15 @@ ADMIN_PANEL_PROMPTS = {
     'removeadmin': 'Send the database admin’s numeric Telegram user ID to remove.',
     'setprice': 'Send: DAYS PRICE_IN_RUPEES (example: 7 60 or 30 180).',
     'removeprice': 'Send the package duration in days to remove.',
+    'setupi': 'Send the UPI ID to use for future payment requests.',
 }
 
 ADMIN_PANEL_DIRECT_COMMANDS = {
     'adminhelp', 'listemojipacks', 'setmessage', 'channelinfo',
     'testchannel', 'stats', 'users', 'tickets', 'history', 'backup',
     'scheduled', 'listadmins', 'pricelist', 'pendingorders',
+    'showupi', 'removeupi', 'setscanner', 'showscanner',
+    'removescanner', 'pendingpayments',
 }
 
 ADMIN_PANEL_ACTIONS = {
@@ -1087,6 +1411,7 @@ ADMIN_PANEL_ACTIONS = {
     'channel': '📢 Channel',
     'reports': '📊 Reports',
     'pricing': '💰 Pricing & Requests',
+    'payments': '💳 Payments',
 }
 
 
@@ -1105,9 +1430,13 @@ def admin_keyboard(user_id):
 
 
 def admin_button_style(command):
-    if command in {'removeadmin', 'unregisteruid', 'stopautolike', 'cancelschedule', 'removeprice'}:
+    if command in {
+            'removeadmin','unregisteruid','stopautolike','cancelschedule',
+            'removeprice','removeupi','removescanner'}:
         return KeyboardButtonStyle.DANGER
-    if command in {'registeruid', 'setautolike', 'completeautolike', 'addadmin', 'testchannel', 'setprice'}:
+    if command in {
+            'registeruid','setautolike','completeautolike','addadmin',
+            'testchannel','setprice','setupi','setscanner'}:
         return KeyboardButtonStyle.SUCCESS
     return KeyboardButtonStyle.PRIMARY
 
@@ -1392,6 +1721,86 @@ async def remove_price(update,context):
 
 
 @admin_only
+async def setupi(update,context):
+    if len(context.args)!=1:
+        return await update.message.reply_text('Usage: /setupi UPI_ID (example: /setupi phantom@upi)')
+    upi_id=context.args[0].strip()
+    if (
+        len(upi_id)>127
+        or not re.fullmatch(
+            r'[A-Za-z0-9][A-Za-z0-9._-]{0,62}@[A-Za-z][A-Za-z0-9.-]{1,62}',
+            upi_id)
+    ):
+        return await update.message.reply_text(
+            'Invalid UPI ID. Use a valid handle such as phantom@upi.')
+    set_setting('upi_id',upi_id)
+    await update.message.reply_text('✅ UPI ID saved. Future orders will use the new ID.')
+
+
+@admin_only
+async def showupi(update,context):
+    upi_id=setting('upi_id').strip()
+    await update.message.reply_text(
+        f'Configured UPI ID: {upi_id}' if upi_id else 'No UPI ID is configured.')
+
+
+@admin_only
+async def removeupi(update,context):
+    with db() as c:
+        cur=c.execute("DELETE FROM settings WHERE key='upi_id'")
+    await update.message.reply_text(
+        '✅ UPI ID removed. New orders cannot check out until one is configured.'
+        if cur.rowcount else 'No UPI ID is configured.')
+
+
+@admin_only
+async def setscanner(update,context):
+    message=update.effective_message
+    source=getattr(message,'reply_to_message',None)
+    photos=getattr(source,'photo',None) if source else None
+    if not photos:
+        return await message.reply_text(
+            'To set the payment QR, send the QR image first, then reply to that image '
+            'with /setscanner. The existing QR will remain unchanged until a valid photo is received.')
+    photo=photos[-1]
+    file_id=getattr(photo,'file_id',None)
+    if not isinstance(file_id,str) or not file_id.strip():
+        return await message.reply_text(
+            'The replied message has no usable Telegram photo file ID. The saved QR was not changed.')
+    set_setting('payment_qr_file_id',file_id)
+    await message.reply_text(
+        '✅ Payment QR saved. Future orders will use the new QR; existing orders keep their saved QR.')
+
+
+@admin_only
+async def showscanner(update,context):
+    file_id=setting('payment_qr_file_id').strip()
+    if not file_id:
+        return await update.message.reply_text('No payment QR is configured.')
+    try:
+        await context.bot.send_photo(
+            chat_id=update.effective_chat.id,
+            photo=file_id,
+            caption='Current payment QR code.')
+    except TelegramError:
+        log.exception('Could not preview the configured payment QR.')
+        return await update.message.reply_text(
+            '❌ Telegram could not display the saved QR. It has not been removed; '
+            'reply to a new QR image with /setscanner to replace it.')
+    await update.message.reply_text('✅ Current payment QR sent above.')
+
+
+@admin_only
+async def removescanner(update,context):
+    with db() as c:
+        cur=c.execute("DELETE FROM settings WHERE key='payment_qr_file_id'")
+    await update.message.reply_text(
+        '✅ Payment QR removed. New orders cannot check out until a QR is configured; '
+        'existing orders keep their saved QR.'
+        if cur.rowcount else 'No payment QR is configured.')
+
+
+@admin_only
 async def price_list_admin(update,context):
     await update.message.reply_text(price_list_text())
 
@@ -1538,6 +1947,7 @@ async def order_status(update, context):
     await update.message.reply_text(
         f"Order {order['id']} | UID {order['ff_uid']}\n"
         f"Status: {order['status']}\n"
+        f"Payment: {order['payment_status']}\n"
         f"Package: {order['duration_days'] or 'Manual'}"
         f"{' days · ' + format_price_minor(order['price_minor']) if order['price_minor'] is not None else ''}\n"
         f"Admin-reported progress: {order['manual_likes']}/{order['target_likes']}\n"
@@ -1547,14 +1957,14 @@ async def order_status(update, context):
 async def send_my_orders(message, user_id):
     with db() as c:
         rows=c.execute(
-            'SELECT ff_uid,player_name,target_likes,manual_likes,status,created_at,duration_days,price_minor '
+            'SELECT id,ff_uid,player_name,target_likes,manual_likes,status,created_at,duration_days,price_minor,payment_status '
             'FROM autolike_orders WHERE user_id=? ORDER BY id DESC LIMIT 10',(user_id,)).fetchall()
         requests=c.execute(
             'SELECT id,ff_uid,target_likes,price_minor,status,order_id '
             'FROM customer_order_requests WHERE user_id=? ORDER BY id DESC LIMIT 10',
             (user_id,)).fetchall()
         duration_requests=c.execute(
-            'SELECT id,ff_uid,duration_days,likes_per_day,target_likes,price_minor,status,order_id '
+            'SELECT id,ff_uid,duration_days,likes_per_day,target_likes,price_minor,status,order_id,payment_status '
             'FROM duration_order_requests WHERE user_id=? ORDER BY id DESC LIMIT 10',
             (user_id,)).fetchall()
     if not rows and not requests and not duration_requests:
@@ -1565,7 +1975,9 @@ async def send_my_orders(message, user_id):
         request_status={
             'pending':'Awaiting admin review',
             'confirmed':'Legacy request registered',
-            'accepted':'Accepted by admin',
+            'awaiting_payment':'Awaiting payment',
+            'payment_review':'Screenshot submitted; awaiting admin approval',
+            'accepted':'Accepted / payment approved',
             'rejected':'Declined by admin',
         }
         lines.extend(
@@ -1574,14 +1986,17 @@ async def send_my_orders(message, user_id):
             f"{request_status.get(row['status'],row['status'])}"
             for row in requests)
         lines.extend(
-            f"Request #{row['id']} · UID {row['ff_uid']} · {row['duration_days']} days · "
-            f"{row['target_likes']:,} target likes · {format_price_minor(row['price_minor'])} · "
-            f"{request_status.get(row['status'],row['status'])}"
+            f"Order #{row['order_id'] or row['id']} · UID {row['ff_uid']} · "
+            f"{row['duration_days']} days · {row['target_likes']:,} target likes · "
+            f"{format_price_minor(row['price_minor'])} · "
+            f"{request_status.get(row['status'],row['status'])} "
+            f"({row['payment_status']})"
             for row in duration_requests)
     if rows:
         lines.append('\n💎 Registered orders')
         lines.extend(
-            f"UID {row['ff_uid']} · {row['status']} · "
+            f"Order #{row['id']} · UID {row['ff_uid']} · {row['status']} · "
+            f"payment {row['payment_status']} · "
             f"{(str(row['duration_days']) + ' days · ') if row['duration_days'] else ''}"
             f"admin-reported {row['manual_likes']}/{row['target_likes']} likes"
             for row in rows)
@@ -2089,7 +2504,7 @@ async def stats(update,context):
             c.execute('SELECT COUNT(*) FROM broadcast_history').fetchone()[0],
             c.execute('SELECT COUNT(*) FROM ff_accounts').fetchone()[0],
             c.execute('SELECT COUNT(*) FROM autolike_orders').fetchone()[0],
-            c.execute("SELECT COUNT(*) FROM autolike_orders WHERE status IN ('pending','in_progress')").fetchone()[0],
+            c.execute("SELECT COUNT(*) FROM autolike_orders WHERE status IN ('pending','in_progress','awaiting_payment','payment_review')").fetchone()[0],
             c.execute("SELECT COUNT(*) FROM scheduled_messages WHERE status='pending'").fetchone()[0],
         ]
     await update.message.reply_text(
@@ -2152,6 +2567,9 @@ ADMIN_COMMAND_HANDLERS = {
     'addadmin': add_admin, 'removeadmin': remove_admin, 'listadmins': list_admins,
     'setprice': set_price, 'removeprice': remove_price,
     'pricelist': price_list_admin, 'pendingorders': pending_order_requests,
+    'setupi': setupi, 'showupi': showupi, 'removeupi': removeupi,
+    'setscanner': setscanner, 'showscanner': showscanner,
+    'removescanner': removescanner, 'pendingpayments': pending_payments,
     'setautolike': set_autolike, 'updatelikes': update_likes,
     'completeautolike': complete_autolike, 'stopautolike': stop_autolike,
     'orderstatus': order_status,
