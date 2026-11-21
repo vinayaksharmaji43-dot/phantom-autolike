@@ -24,6 +24,7 @@ CONFIG_ADMIN_IDS = {
 }
 DB_ADMIN_IDS = set()
 DB_NAME = os.getenv('DB_NAME', 'phantom_bot.db')
+MAX_SQLITE_INT = 9223372036854775807
 DEFAULT_CHANNEL_ID = os.getenv('CHANNEL_ID', '').strip()
 DEFAULT_CHANNEL_LINK = os.getenv('CHANNEL_LINK', '').strip()
 logging.basicConfig(level=logging.INFO, format='%(asctime)s %(levelname)s %(name)s: %(message)s')
@@ -61,6 +62,8 @@ def init_db():
         CREATE TABLE IF NOT EXISTS message_templates(id INTEGER PRIMARY KEY CHECK(id=1), content TEXT, entities TEXT, media_type TEXT, media_id TEXT, updated_at TEXT);
         CREATE TABLE IF NOT EXISTS autolike_orders(id INTEGER PRIMARY KEY AUTOINCREMENT, ff_uid TEXT, user_id INTEGER, player_name TEXT, target_likes INTEGER, manual_likes INTEGER NOT NULL DEFAULT 0, status TEXT DEFAULT 'pending', created_at TEXT);
         CREATE TABLE IF NOT EXISTS order_events(id INTEGER PRIMARY KEY AUTOINCREMENT, order_id INTEGER NOT NULL, event_type TEXT NOT NULL, details TEXT NOT NULL, created_by INTEGER NOT NULL, created_at TEXT NOT NULL);
+        CREATE TABLE IF NOT EXISTS like_prices(likes INTEGER PRIMARY KEY, price_minor INTEGER NOT NULL, updated_by INTEGER NOT NULL, updated_at TEXT NOT NULL);
+        CREATE TABLE IF NOT EXISTS customer_order_requests(id INTEGER PRIMARY KEY AUTOINCREMENT, user_id INTEGER NOT NULL, ff_uid TEXT NOT NULL, target_likes INTEGER NOT NULL, price_minor INTEGER NOT NULL, status TEXT NOT NULL DEFAULT 'pending', created_at TEXT NOT NULL, order_id INTEGER);
         ''')
         order_columns = {row['name'] for row in c.execute('PRAGMA table_info(autolike_orders)')}
         if 'manual_likes' not in order_columns:
@@ -207,6 +210,8 @@ def membership_keyboard(link):
     return InlineKeyboardMarkup(rows)
 
 async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    for key in ('awaiting_order_uid','order_likes','order_price_minor'):
+        context.user_data.pop(key,None)
     upsert_user(update.effective_user)
     membership = True
     if not is_admin(update.effective_user.id) and channel_id():
@@ -234,6 +239,10 @@ def main_keyboard(user_id=None):
         [InlineKeyboardButton('🆔 My ID', callback_data='myid'),
          InlineKeyboardButton('ℹ️ Help', callback_data='help', style=KeyboardButtonStyle.PRIMARY)],
     ]
+    if user_id is None or not is_admin(user_id):
+        rows.insert(0,[InlineKeyboardButton(
+            '🛒 Order Likes', callback_data='order:menu',
+            style=KeyboardButtonStyle.SUCCESS)])
     if user_id is not None and is_admin(user_id):
         rows.append([InlineKeyboardButton(
             '👑 Admin Panel', callback_data='admin:menu',
@@ -241,7 +250,7 @@ def main_keyboard(user_id=None):
     return InlineKeyboardMarkup(rows)
 
 async def help_user(update, context):
-    msg = '👤 USER COMMANDS\n/start — Open dashboard\n/help — Help\n/subscribe — Subscribe to updates\n/unsubscribe — Unsubscribe\n/myorders — Check your linked orders\n/support — Contact support\n/myid — Show Telegram ID'
+    msg = '👤 USER COMMANDS\n/start — Open dashboard\n/help — Help\n/prices — View available like packages\n/subscribe — Subscribe to updates\n/unsubscribe — Unsubscribe\n/myorders — Check your linked orders and requests\n/support — Contact support\n/myid — Show Telegram ID'
     await update.effective_message.reply_text(msg, parse_mode=ParseMode.MARKDOWN)
 
 async def subscribe(update, context):
@@ -281,8 +290,24 @@ async def admin_panel_callbacks(update: Update, context: ContextTypes.DEFAULT_TY
 
 async def callbacks(update: Update, context: ContextTypes.DEFAULT_TYPE):
     q=update.callback_query
+    if q.data.startswith('orderreq:') and not is_admin(q.from_user.id):
+        await q.answer('Admin only.',show_alert=True)
+        return
     await q.answer()
-    if q.data=='myorders':
+    if q.data=='order:menu':
+        await show_order_packages(q.message)
+    elif q.data.startswith('order:package:'):
+        await select_order_package(q,context)
+    elif q.data=='order:cancel':
+        context.user_data.pop('awaiting_order_uid',None)
+        context.user_data.pop('order_likes',None)
+        context.user_data.pop('order_price_minor',None)
+        await q.message.edit_text(
+            'Order request cancelled. Use /start to return to the menu.',
+            reply_markup=main_keyboard(q.from_user.id))
+    elif q.data.startswith('orderreq:'):
+        await handle_order_request_action(q,context)
+    elif q.data=='myorders':
         await send_my_orders(q.message, q.from_user.id)
     elif q.data=='verify_join':
         membership=await membership_ok(q.from_user.id, context)
@@ -308,6 +333,245 @@ async def callbacks(update: Update, context: ContextTypes.DEFAULT_TYPE):
     elif q.data.startswith('ticketreply:') and is_admin(q.from_user.id):
         tid=q.data.split(':',1)[1]; context.user_data['reply_ticket']=tid
         await q.message.reply_text(f'Send the reply for ticket {tid}.')
+
+
+def format_price_minor(price_minor):
+    return f'₹{price_minor // 100:,}.{price_minor % 100:02d}'
+
+
+def parse_price_minor(value):
+    if not re.fullmatch(r'\d+(?:\.\d{1,2})?', value or ''):
+        return None
+    rupees, _, paise = value.partition('.')
+    if len(rupees)>17:
+        return None
+    price_minor=int(rupees) * 100 + int((paise + '00')[:2])
+    return price_minor if price_minor <= MAX_SQLITE_INT else None
+
+
+def price_list_text(rows=None):
+    if rows is None:
+        with db() as c:
+            rows=c.execute(
+                'SELECT likes,price_minor FROM like_prices ORDER BY likes').fetchall()
+    if not rows:
+        return 'No like packages are available right now.'
+    lines=['💰 LIKE PACKAGES']
+    lines.extend(
+        f"💎 {row['likes']:,} likes — {format_price_minor(row['price_minor'])}"
+        for row in rows)
+    return '\n'.join(lines)
+
+
+async def show_order_packages(message):
+    with db() as c:
+        rows=c.execute(
+            'SELECT likes,price_minor FROM like_prices ORDER BY likes').fetchall()
+    if not rows:
+        return await message.edit_text(
+            'No order packages are available right now. Please contact support.',
+            reply_markup=InlineKeyboardMarkup([[
+                InlineKeyboardButton(
+                    '⬅️ Back', callback_data='order:cancel',
+                    style=KeyboardButtonStyle.PRIMARY)
+            ]]))
+    buttons=[
+        [InlineKeyboardButton(
+            f"{row['likes']:,} likes · {format_price_minor(row['price_minor'])}",
+            callback_data=f"order:package:{row['likes']}",
+            style=KeyboardButtonStyle.SUCCESS)]
+        for row in rows
+    ]
+    buttons.append([InlineKeyboardButton(
+        '⬅️ Back', callback_data='order:cancel',
+        style=KeyboardButtonStyle.PRIMARY)])
+    await message.edit_text(
+        '🛒 ORDER LIKES\n\nChoose a package below.\n'
+        'The bot records your request; it does not process payments or deliver likes.',
+        reply_markup=InlineKeyboardMarkup(buttons))
+
+
+async def select_order_package(q,context):
+    try:
+        likes=int(q.data.rsplit(':',1)[1])
+    except (ValueError,IndexError):
+        return await show_order_packages(q.message)
+    if likes<=0 or likes>MAX_SQLITE_INT:
+        return await show_order_packages(q.message)
+    with db() as c:
+        row=c.execute(
+            'SELECT price_minor FROM like_prices WHERE likes=?',(likes,)).fetchone()
+    if not row:
+        return await show_order_packages(q.message)
+    context.user_data['awaiting_order_uid']=True
+    context.user_data['order_likes']=likes
+    context.user_data['order_price_minor']=row['price_minor']
+    await q.message.edit_text(
+        f'Package: {likes:,} likes — {format_price_minor(row["price_minor"])}\n\n'
+        'Send the FF UID already linked to your Telegram account by an admin. '
+        'Buyers cannot register or change UID ownership themselves. '
+        'An admin will review your request and confirm payment manually; '
+        'likes are not automatically delivered.',
+        reply_markup=InlineKeyboardMarkup([[
+            InlineKeyboardButton(
+                '❌ Cancel', callback_data='order:cancel',
+                style=KeyboardButtonStyle.DANGER)
+        ]]))
+
+
+async def handle_customer_order_uid(update,context):
+    message=update.effective_message
+    user=update.effective_user
+    uid=(message.text or '').strip() if message else ''
+    if not uid.isdigit():
+        await message.reply_text('Send a numeric FF UID, or tap Cancel on the order menu.')
+        return
+    registered=registered_user(uid)
+    if not registered or registered['user_id'] != user.id:
+        context.user_data.pop('awaiting_order_uid',None)
+        context.user_data.pop('order_likes',None)
+        context.user_data.pop('order_price_minor',None)
+        await message.reply_text(
+            'This UID is not linked to your Telegram account. No order was created. '
+            'Please contact an admin to register your UID first.')
+        return
+    likes=context.user_data.get('order_likes')
+    price_minor=context.user_data.get('order_price_minor')
+    if not isinstance(likes,int) or not isinstance(price_minor,int):
+        context.user_data.pop('awaiting_order_uid',None)
+        await message.reply_text('Your order session expired. Tap Order Likes and try again.')
+        return
+    with db() as c:
+        cur=c.execute(
+            'INSERT INTO customer_order_requests(user_id,ff_uid,target_likes,price_minor,created_at) VALUES(?,?,?,?,?)',
+            (user.id,uid,likes,price_minor,now()))
+        request_id=cur.lastrowid
+    context.user_data.pop('awaiting_order_uid',None)
+    context.user_data.pop('order_likes',None)
+    context.user_data.pop('order_price_minor',None)
+    keyboard=InlineKeyboardMarkup([[
+        InlineKeyboardButton(
+            '💸 Confirm payment & register',
+            callback_data=f'orderreq:confirm:{request_id}',
+            style=KeyboardButtonStyle.SUCCESS),
+        InlineKeyboardButton(
+            '❌ Reject',
+            callback_data=f'orderreq:reject:{request_id}',
+            style=KeyboardButtonStyle.DANGER),
+    ]])
+    notice=(
+        f'🧾 CUSTOMER ORDER REQUEST #{request_id}\n'
+        f'User ID: {user.id}\nFF UID: {uid}\n'
+        f'Player: {registered["player_name"] or "Not set"}\n'
+        f'Package: {likes:,} likes\nPrice: {format_price_minor(price_minor)}\n'
+        'Status: awaiting admin review/payment confirmation.')
+    notified=False
+    for admin_id in sorted(all_admin_ids()):
+        try:
+            await context.bot.send_message(admin_id,notice,reply_markup=keyboard)
+            notified=True
+        except TelegramError:
+            log.exception('Could not notify admin %s about customer order request %s',admin_id,request_id)
+    if notified:
+        await message.reply_text(
+            f'✅ Order request #{request_id} sent to the admins.\n'
+            f'UID: {uid} · {likes:,} likes · {format_price_minor(price_minor)}\n'
+            'Payment is not collected by the bot. Wait for an admin to confirm it; '
+            'likes have not been delivered.')
+    else:
+        await message.reply_text(
+            f'Your request #{request_id} was saved, but admin notification failed. '
+            'Please contact support. No payment or delivery was processed.')
+
+
+async def finish_order_request_message(q,context,text):
+    kwargs={}
+    if (
+        context.user_data.get('admin_panel_chat_id')==q.message.chat_id
+        and context.user_data.get('admin_panel_message_id')==q.message.message_id
+    ):
+        kwargs['reply_markup']=admin_result_keyboard(context)
+    return await q.message.edit_text(text,**kwargs)
+
+
+async def handle_order_request_action(q,context):
+    parts=q.data.split(':')
+    if len(parts)!=3 or parts[1] not in {'confirm','reject'} or not parts[2].isdigit():
+        await finish_order_request_message(q,context,'Invalid customer order action.')
+        return
+    action,request_id=parts[1],int(parts[2])
+    if action=='reject':
+        with db() as c:
+            cur=c.execute(
+                "UPDATE customer_order_requests SET status='rejected' WHERE id=? AND status='pending'",
+                (request_id,))
+            request=c.execute(
+                'SELECT user_id FROM customer_order_requests WHERE id=?',(request_id,)).fetchone()
+        if not request or not cur.rowcount:
+            await finish_order_request_message(
+                q,context,'This request was already handled or no longer exists.')
+            return
+        try:
+            await context.bot.send_message(
+                request['user_id'],
+                f'❌ Your order request #{request_id} was declined by an admin. Contact support if you need help.')
+            notify='Buyer notified.'
+        except TelegramError:
+            log.exception('Could not notify buyer about rejected order request %s',request_id)
+            notify='Buyer notification failed.'
+        await finish_order_request_message(
+            q,context,f'Order request #{request_id} rejected. {notify}')
+        return
+
+    with db() as c:
+        request=c.execute(
+            'SELECT * FROM customer_order_requests WHERE id=?',(request_id,)).fetchone()
+        if not request or request['status']!='pending':
+            await finish_order_request_message(
+                q,context,'This request was already handled or no longer exists.')
+            return
+        registered=c.execute(
+            'SELECT user_id,player_name FROM ff_accounts WHERE ff_uid=?',
+            (request['ff_uid'],)).fetchone()
+        if not registered or registered['user_id'] != request['user_id']:
+            await finish_order_request_message(
+                q,context,
+                f'Cannot register request #{request_id}: its UID is no longer linked to that buyer. '
+                'Check the UID registration and review the request again.')
+            return
+        updated=c.execute(
+            "UPDATE customer_order_requests SET status='confirmed' WHERE id=? AND status='pending'",
+            (request_id,))
+        if updated.rowcount!=1:
+            await finish_order_request_message(q,context,'This request was already handled.')
+            return
+        cur=c.execute(
+            'INSERT INTO autolike_orders(ff_uid,user_id,player_name,target_likes,created_at) VALUES(?,?,?,?,?)',
+            (request['ff_uid'],request['user_id'],registered['player_name'],
+             request['target_likes'],now()))
+        order_id=cur.lastrowid
+        c.execute(
+            'INSERT INTO order_events(order_id,event_type,details,created_by,created_at) VALUES(?,?,?,?,?)',
+            (order_id,'registered',
+             f"Customer request #{request_id}; payment manually confirmed by admin; price {format_price_minor(request['price_minor'])}; target {request['target_likes']} likes",
+             q.from_user.id,now()))
+        c.execute(
+            'UPDATE customer_order_requests SET order_id=? WHERE id=?',
+            (order_id,request_id))
+    try:
+        await context.bot.send_message(
+            request['user_id'],
+            f'✅ An admin marked payment received for request #{request_id} and registered order #{order_id}.\n'
+            f"Target: {request['target_likes']:,} likes for UID {request['ff_uid']}.\n"
+            'This bot does not deliver or independently verify likes.')
+        notify='Buyer notified.'
+    except TelegramError:
+        log.exception('Could not notify buyer for confirmed order request %s',request_id)
+        notify='Buyer notification failed.'
+    await finish_order_request_message(
+        q,context,
+        f'✅ Request #{request_id} marked paid by admin; order #{order_id} registered. '
+        f'No likes were delivered by the bot. {notify}')
 
 async def create_ticket_message(update, context):
     m=update.effective_message; user=update.effective_user
@@ -412,6 +676,9 @@ async def handle_message(update, context):
     user=update.effective_user; m=update.effective_message
     if not user: return
     upsert_user(user)
+    if context.user_data.get('awaiting_order_uid'):
+        await handle_customer_order_uid(update,context)
+        return
     if is_admin(user.id):
         if await handle_admin_broadcast_input(update,context):
             return
@@ -499,6 +766,10 @@ def admin_help_text():
         'registeruid': 'FF_UID USER_TG_ID PLAYER_NAME — Link a UID to its buyer.',
         'unregisteruid': 'FF_UID — Remove a UID registration.',
         'uidinfo': 'FF_UID — Show the registered owner for a UID.',
+        'setprice': 'LIKES PRICE_IN_RUPEES — Set or update a customer package price.',
+        'removeprice': 'LIKES — Remove a customer package.',
+        'pricelist': '— Show configured package prices (admin only).',
+        'pendingorders': '— Review customer requests; confirm only after checking payment.',
         'setautolike': 'FF_UID LIKES USER_TG_ID PLAYER_NAME — Record an order.',
         'updatelikes': 'FF_UID LIKES — Record admin-reported progress.',
         'completeautolike': 'FF_UID — Manually mark an order complete.',
@@ -615,6 +886,12 @@ ADMIN_PANEL_CATEGORIES = {
         ('💾 Database backup', 'backup'),
         ('🛠️ Command list', 'adminhelp'),
     ),
+    'pricing': (
+        ('💰 Set likes price', 'setprice'),
+        ('📋 Price list', 'pricelist'),
+        ('🗑️ Remove price', 'removeprice'),
+        ('🧾 Customer requests', 'pendingorders'),
+    ),
 }
 
 OWNER_PANEL_COMMANDS = (
@@ -642,12 +919,14 @@ ADMIN_PANEL_PROMPTS = {
     'cancelschedule': 'Send the scheduled message ID to cancel.',
     'addadmin': 'Send the new admin’s numeric Telegram user ID.',
     'removeadmin': 'Send the database admin’s numeric Telegram user ID to remove.',
+    'setprice': 'Send: LIKES PRICE_IN_RUPEES (example: 1000 50 or 1000 49.50).',
+    'removeprice': 'Send the likes amount whose price should be removed.',
 }
 
 ADMIN_PANEL_DIRECT_COMMANDS = {
     'adminhelp', 'listemojipacks', 'setmessage', 'channelinfo',
     'testchannel', 'stats', 'users', 'tickets', 'history', 'backup',
-    'scheduled', 'listadmins',
+    'scheduled', 'listadmins', 'pricelist', 'pendingorders',
 }
 
 ADMIN_PANEL_ACTIONS = {
@@ -655,6 +934,7 @@ ADMIN_PANEL_ACTIONS = {
     'messages': '✉️ Messages & Emoji',
     'channel': '📢 Channel',
     'reports': '📊 Reports',
+    'pricing': '💰 Pricing & Requests',
 }
 
 
@@ -673,9 +953,9 @@ def admin_keyboard(user_id):
 
 
 def admin_button_style(command):
-    if command in {'removeadmin', 'unregisteruid', 'stopautolike', 'cancelschedule'}:
+    if command in {'removeadmin', 'unregisteruid', 'stopautolike', 'cancelschedule', 'removeprice'}:
         return KeyboardButtonStyle.DANGER
-    if command in {'registeruid', 'setautolike', 'completeautolike', 'addadmin', 'testchannel'}:
+    if command in {'registeruid', 'setautolike', 'completeautolike', 'addadmin', 'testchannel', 'setprice'}:
         return KeyboardButtonStyle.SUCCESS
     return KeyboardButtonStyle.PRIMARY
 
@@ -927,6 +1207,78 @@ async def uid_info(update,context):
     if not r: return await update.message.reply_text('UID is not registered.')
     await update.message.reply_text(f"UID: {r['ff_uid']}\nOwner Telegram ID: {r['user_id']}\nPlayer: {r['player_name'] or 'Not set'}")
 
+
+@admin_only
+async def set_price(update,context):
+    if len(context.args)!=2 or not context.args[0].isdigit() or len(context.args[0])>19:
+        return await update.message.reply_text('Usage: /setprice LIKES PRICE_IN_RUPEES (example: /setprice 1000 49.50)')
+    likes=int(context.args[0])
+    price_minor=parse_price_minor(context.args[1])
+    if likes<=0 or likes>MAX_SQLITE_INT:
+        return await update.message.reply_text('LIKES must be a positive whole number within SQLite’s supported range.')
+    if price_minor is None or price_minor<=0:
+        return await update.message.reply_text('Price must be a positive rupee amount with at most 2 decimal places.')
+    with db() as c:
+        c.execute(
+            'INSERT INTO like_prices(likes,price_minor,updated_by,updated_at) VALUES(?,?,?,?) '
+            'ON CONFLICT(likes) DO UPDATE SET price_minor=excluded.price_minor,updated_by=excluded.updated_by,updated_at=excluded.updated_at',
+            (likes,price_minor,update.effective_user.id,now()))
+    await update.message.reply_text(
+        f'✅ Price set: {likes:,} likes = {format_price_minor(price_minor)}.')
+
+
+@admin_only
+async def remove_price(update,context):
+    if len(context.args)!=1 or not context.args[0].isdigit() or len(context.args[0])>19 or int(context.args[0])<=0:
+        return await update.message.reply_text('Usage: /removeprice LIKES')
+    likes=int(context.args[0])
+    if likes>MAX_SQLITE_INT:
+        return await update.message.reply_text('LIKES is outside SQLite’s supported range.')
+    with db() as c:
+        cur=c.execute('DELETE FROM like_prices WHERE likes=?',(likes,))
+    await update.message.reply_text(
+        f'✅ Removed the {likes:,}-like package.' if cur.rowcount
+        else f'No price package exists for {likes:,} likes.')
+
+
+@admin_only
+async def price_list_admin(update,context):
+    await update.message.reply_text(price_list_text())
+
+
+async def public_price_list(update,context):
+    await update.effective_message.reply_text(price_list_text())
+
+
+@admin_only
+async def pending_order_requests(update,context):
+    with db() as c:
+        rows=c.execute(
+            "SELECT id,user_id,ff_uid,target_likes,price_minor,created_at "
+            "FROM customer_order_requests WHERE status='pending' ORDER BY id LIMIT 20").fetchall()
+    if not rows:
+        return await update.message.reply_text('There are no pending customer order requests.')
+    lines=['🧾 PENDING CUSTOMER REQUESTS']
+    buttons=[]
+    for row in rows:
+        lines.append(
+            f"#{row['id']} · User {row['user_id']} · UID {row['ff_uid']} · "
+            f"{row['target_likes']:,} likes · {format_price_minor(row['price_minor'])}")
+        buttons.append([
+            InlineKeyboardButton(
+                f"💸 Confirm #{row['id']}",
+                callback_data=f"orderreq:confirm:{row['id']}",
+                style=KeyboardButtonStyle.SUCCESS),
+            InlineKeyboardButton(
+                f"❌ Reject #{row['id']}",
+                callback_data=f"orderreq:reject:{row['id']}",
+                style=KeyboardButtonStyle.DANGER),
+        ])
+    lines.append('Confirm only after you have manually verified payment.')
+    await update.message.reply_text(
+        '\n'.join(lines),reply_markup=InlineKeyboardMarkup(buttons))
+
+
 @admin_only
 async def set_autolike(update,context):
     a=context.args
@@ -1025,13 +1377,32 @@ async def order_status(update, context):
 async def send_my_orders(message, user_id):
     with db() as c:
         rows=c.execute('SELECT ff_uid,player_name,target_likes,manual_likes,status,created_at FROM autolike_orders WHERE user_id=? ORDER BY id DESC LIMIT 10',(user_id,)).fetchall()
-    if not rows:
-        return await message.reply_text('No orders are linked to your Telegram account yet.')
+        requests=c.execute(
+            'SELECT id,ff_uid,target_likes,price_minor,status,order_id '
+            'FROM customer_order_requests WHERE user_id=? ORDER BY id DESC LIMIT 10',
+            (user_id,)).fetchall()
+    if not rows and not requests:
+        return await message.reply_text('No orders or requests are linked to your Telegram account yet.')
     lines=['📋 YOUR RECENT ORDERS']
-    lines.extend(
-        f"UID {row['ff_uid']} | {row['status']} | admin-reported {row['manual_likes']}/{row['target_likes']}"
-        for row in rows)
-    lines.append('Progress is manually reported; the bot does not deliver or verify likes.')
+    if requests:
+        lines.append('\n🧾 Order requests')
+        request_status={
+            'pending':'Awaiting admin review/payment confirmation',
+            'confirmed':'Payment manually confirmed; order registered',
+            'rejected':'Declined by admin',
+        }
+        lines.extend(
+            f"Request #{row['id']} · UID {row['ff_uid']} · {row['target_likes']:,} likes · "
+            f"{format_price_minor(row['price_minor'])} · "
+            f"{request_status.get(row['status'],row['status'])}"
+            for row in requests)
+    if rows:
+        lines.append('\n💎 Registered orders')
+        lines.extend(
+            f"UID {row['ff_uid']} · {row['status']} · admin-reported "
+            f"{row['manual_likes']}/{row['target_likes']} likes"
+            for row in rows)
+    lines.append('Payments are handled manually. Likes are not delivered or verified by the bot.')
     await message.reply_text('\n'.join(lines))
 
 
@@ -1596,6 +1967,8 @@ ADMIN_COMMAND_HANDLERS = {
     'admin': admin_dashboard, 'adminhelp': admin_help,
     'registeruid': register_uid, 'unregisteruid': unregister_uid, 'uidinfo': uid_info,
     'addadmin': add_admin, 'removeadmin': remove_admin, 'listadmins': list_admins,
+    'setprice': set_price, 'removeprice': remove_price,
+    'pricelist': price_list_admin, 'pendingorders': pending_order_requests,
     'setautolike': set_autolike, 'updatelikes': update_likes,
     'completeautolike': complete_autolike, 'stopautolike': stop_autolike,
     'orderstatus': order_status,
@@ -1614,7 +1987,7 @@ def main():
     init_db()
     if not all_admin_ids(): raise SystemExit('Set at least one admin ID in .env or the bot database.')
     app=Application.builder().token(BOT_TOKEN).post_init(post_init).post_stop(post_stop).build()
-    for cmd,fn in {'start':start,'help':help_user,'subscribe':subscribe,'unsubscribe':unsubscribe,'myid':myid,'myorders':my_orders,**ADMIN_COMMAND_HANDLERS}.items():
+    for cmd,fn in {'start':start,'help':help_user,'prices':public_price_list,'subscribe':subscribe,'unsubscribe':unsubscribe,'myid':myid,'myorders':my_orders,**ADMIN_COMMAND_HANDLERS}.items():
         app.add_handler(CommandHandler(cmd,fn))
     app.add_handler(CallbackQueryHandler(
         admin_panel_callbacks,pattern=r'^admin:'))

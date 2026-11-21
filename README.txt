@@ -68,6 +68,10 @@ ADMIN COMMANDS
 --------------
 /admin
 /adminhelp
+/setprice LIKES PRICE_IN_RUPEES
+/removeprice LIKES
+/pricelist
+/pendingorders
 /addadmin USER_ID
 /removeadmin USER_ID
 /listadmins
@@ -100,6 +104,20 @@ ADMIN COMMANDS
 /history
 /backup
 /myorders
+
+CUSTOMER ORDER BUTTON AND PRICING
+---------------------------------
+- The user dashboard includes an Order Likes button. Buyers choose an admin-set
+  package and submit an FF UID already linked to their Telegram account.
+- Admins manage packages in Admin Panel > Pricing & Requests, or with
+  /setprice LIKES PRICE_IN_RUPEES (for example, /setprice 1000 49.50),
+  /pricelist, and /removeprice LIKES. /prices is public.
+- Buyer orders are stored as requests and sent to admins for review.
+  An admin must manually check payment, then press “Confirm payment & register”;
+  that action records a pending order. The bot does not process payments or
+  deliver/verify Free Fire likes.
+- Buyers cannot register UID ownership themselves. If an FF UID is not already
+  linked to that buyer by an admin, the order request is not created.
 
 ADMIN ACCESS AND DASHBOARD
 --------------------------
