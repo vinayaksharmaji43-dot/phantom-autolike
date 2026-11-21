@@ -68,8 +68,8 @@ ADMIN COMMANDS
 --------------
 /admin
 /adminhelp
-/setprice LIKES PRICE_IN_RUPEES
-/removeprice LIKES
+/setprice DAYS PRICE_IN_RUPEES
+/removeprice DAYS
 /pricelist
 /pendingorders
 /addadmin USER_ID
@@ -105,19 +105,20 @@ ADMIN COMMANDS
 /backup
 /myorders
 
-CUSTOMER ORDER BUTTON AND PRICING
----------------------------------
-- The user dashboard includes an Order Likes button. Buyers choose an admin-set
-  package and submit an FF UID already linked to their Telegram account.
-- Admins manage packages in Admin Panel > Pricing & Requests, or with
-  /setprice LIKES PRICE_IN_RUPEES (for example, /setprice 1000 49.50),
-  /pricelist, and /removeprice LIKES. /prices is public.
-- Buyer orders are stored as requests and sent to admins for review.
-  An admin must manually check payment, then press “Confirm payment & register”;
-  that action records a pending order. The bot does not process payments or
-  deliver/verify Free Fire likes.
-- Buyers cannot register UID ownership themselves. If an FF UID is not already
-  linked to that buyer by an admin, the order request is not created.
+CUSTOMER DYNAMIC AUTO-LIKE PRICING
+----------------------------------
+- The user dashboard's Order Likes button shows the AUTOLIKE PRICE LIST and
+  one full-width, colored button per configured duration package.
+- Default packages are 7/15/30/60/90 days at ₹50/₹90/₹150/₹280/₹400.
+  Each package is 220 likes/day. `/prices` displays the current list.
+- Admins can update a duration in Admin Panel > Pricing & Requests or with
+  `/setprice DAYS AMOUNT` (for example, `/setprice 7 60` or `/setprice 30 180`).
+  `/removeprice DAYS` removes a duration; `/pricelist` shows current prices.
+- A buyer selects a package, enters an FF UID already linked to their Telegram
+  account by an admin, reviews the total price, and confirms the request.
+  Admins can accept or reject requests from the notification or `/pendingorders`.
+- Prices and order requests are stored in SQLite. The bot does not collect
+  payments or automatically deliver/verify Free Fire likes.
 
 ADMIN ACCESS AND DASHBOARD
 --------------------------
