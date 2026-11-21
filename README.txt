@@ -1,0 +1,178 @@
+PHANTOM AUTOLIKE
+================
+
+This project is an admin-managed Telegram bot for UID registration, manual AutoLike
+order tracking, custom-emoji templates, channel operations, support tickets,
+broadcasts, and scheduled messages.
+
+REQUIREMENTS
+------------
+- Python 3.10 or later
+- python-telegram-bot 22.7 or later (22.x)
+- A Telegram bot token from @BotFather
+- The bot's original owner's numeric Telegram user ID
+
+INSTALL AND CONFIGURE
+---------------------
+1. Extract the project ZIP into a folder.
+2. Install dependencies:
+       python -m pip install -r requirements.txt
+3. Copy .env.example to a new file named .env.
+4. Edit .env and set:
+       BOT_TOKEN=your_bot_token
+       ADMIN_ID=your_numeric_telegram_user_id
+       CHANNEL_LINK=
+       CHANNEL_ID=
+       DB_NAME=phantom_bot.db
+   Keep .env private. Never send or publish the bot token. If it is exposed,
+   revoke it with @BotFather and replace it.
+5. Start the bot:
+       python phantom_autolike.py
+
+ANDROID / TERMUX
+----------------
+1. Install Termux from a trusted source and open it.
+2. Install Python and unzip:
+       pkg update
+       pkg install python unzip
+3. Extract the project ZIP, then change into the extracted folder:
+       cd /path/to/phantom-autolike
+4. Install dependencies:
+       python -m pip install -r requirements.txt
+5. Create and edit the private configuration:
+       cp .env.example .env
+       nano .env
+   Set BOT_TOKEN and ADMIN_ID; optionally set CHANNEL_LINK and CHANNEL_ID.
+   Save in nano with Ctrl+O, Enter, then exit with Ctrl+X.
+6. Start:
+       python phantom_autolike.py
+7. Stop with Ctrl+C. Restart by running the same start command again.
+
+Termux may stop background processes to save battery. A VPS or another always-on
+host is required if the bot must remain online continuously; keeping Termux open
+and preventing Android battery optimization may help, but does not guarantee
+24/7 uptime.
+
+ADMIN COMMANDS
+--------------
+/admin
+/adminhelp
+/addadmin USER_ID
+/removeadmin USER_ID
+/listadmins
+/registeruid FF_UID USER_TG_ID PLAYER_NAME
+/unregisteruid FF_UID
+/uidinfo FF_UID
+/setautolike FF_UID LIKES USER_TG_ID PLAYER_NAME
+/updatelikes FF_UID LIKES
+/completeautolike FF_UID
+/stopautolike FF_UID
+/orderstatus FF_UID
+/addemojipack https://t.me/addemoji/PackShortName
+/listemojipacks
+/setmessage
+/senduid FF_UID
+/forwarduid FF_UID
+/setchannel https://t.me/PublicChannel
+/setchannel CHANNEL_ID INVITE_LINK
+/channelinfo
+/testchannel
+/forward (reply to a source message)
+/send USER_TG_ID MESSAGE
+/broadcast subscribers|all|channel|both MESSAGE
+/schedule subscribers|channel|both YYYY-MM-DDTHH:MM MESSAGE
+/scheduled
+/cancelschedule MESSAGE_ID
+/stats
+/users
+/tickets
+/history
+/backup
+/myorders
+
+ADMIN ACCESS AND DASHBOARD
+--------------------------
+- ADMIN_ID is the original owner. Only the original owner can add or remove
+  administrators. Other admins are stored in SQLite and cannot manage admins.
+- Admins also see an Admin Panel button below the regular /start menu; it opens
+  the categorized inline dashboard. /admin opens the same dashboard.
+  Navigation, prompts, and results
+  edit the same dashboard message. Send the requested input as a separate
+  message when prompted.
+- /adminhelp lists the registered admin commands and their usage.
+- Native blue, green, and red button styles are used where supported. Telegram
+  clients released before February 9, 2026 may show their default button colors.
+- Buyers cannot register or change UIDs; an admin links each UID to its buyer.
+
+UID AND ORDER TRACKING
+----------------------
+Admins register UIDs with /registeruid FF_UID USER_TG_ID PLAYER_NAME.
+The bot can notify the linked buyer and record manual progress, completion, or
+stopping. No Free Fire AutoLike API is configured: the bot does not deliver or
+independently verify likes. Order messages and status labels do not claim that
+likes were delivered automatically.
+
+CUSTOM EMOJI AND MESSAGE TEMPLATES
+----------------------------------
+- /addemojipack accepts a Telegram addemoji pack link. The bot uses
+  getStickerSet to read actual custom emoji IDs and emoji mappings; it never
+  invents IDs. Inaccessible packs or packs without usable mappings are rejected.
+- /setmessage prompts for a text or supported media message and saves it in
+  SQLite. It does not send the template while saving. Use it again to replace
+  the template.
+- On delivery, exact supported Unicode emoji matches become Telegram custom
+  emoji entities. Unsupported emojis remain unchanged, and supported formatting
+  entities are preserved where Telegram permits them. UTF-16 offsets are used.
+- Telegram may not expose usable emoji metadata for every pack. The bot can
+  only convert mappings returned by the Bot API.
+- /senduid sends the saved template directly to the registered UID owner.
+- /forwarduid sends it to the owner, then uses Telegram's forward operation on
+  that exact sent message for the configured channel. It does not reconstruct
+  the channel post from plain text. /senduid is the direct-only alternative.
+  Forwarding may fail if the channel is inaccessible, the bot lacks permission,
+  or Telegram restricts the message; the admin receives an error.
+
+CHANNEL SETUP
+-------------
+- Public channel: /setchannel https://t.me/ChannelUsername
+- Private channel: /setchannel -1001234567890 https://t.me/+InviteLink
+- The bot checks that it is a channel administrator with posting permission
+  before saving a usable channel configuration.
+- A private invite link alone cannot reveal the private channel's internal ID.
+  It can be saved as the join link, but a channel ID is still required for
+  posting and membership checks.
+- /channelinfo checks channel access and bot posting status. /testchannel sends
+  a test post to the configured channel.
+- New users are checked with Telegram's getChatMember method. Temporary API
+  failures show a retry option instead of permanently denying access.
+
+OTHER FEATURES
+--------------
+- Support accepts text, photos, videos, and documents; tickets and message
+  history are stored in SQLite.
+- Broadcasts can target subscribers, all registered bot users, the configured
+  channel, or both subscribers and the channel. To send arbitrary text, media,
+  or formatting, run `/broadcast TARGET` and then send the message as the next
+  message. The dashboard offers audience buttons, so a target does not need to
+  be typed; text aliases such as `all users` and `all user` are also accepted.
+  Broadcast input is copied with Telegram's copy operation so captions and
+  entities are retained; unsupported/protected messages are reported as failed
+  deliveries. Successes and failures are counted and recorded.
+- Scheduled messages are stored in SQLite and picked up after restart. Pending
+  jobs are claimed before sending to avoid duplicate delivery. Times without a
+  timezone use the host's local timezone.
+- /stats reports users, subscribers, UIDs, orders, open tickets, broadcasts,
+  and scheduled messages.
+- /backup creates a consistent SQLite backup and sends it to the admin.
+- Existing databases are migrated in place; startup does not delete or reset
+  existing tables.
+
+PRIVACY AND LIMITATIONS
+-----------------------
+- The bot can direct-message a buyer only if Telegram permits the message; a
+  buyer who has never started the bot or has blocked it may not receive it.
+- Channel posting and membership checks require suitable bot permissions.
+- Forwarded messages retain Telegram's normal forwarding attribution. Telegram
+  may restrict forwarding protected content; the bot reports forwarding errors.
+- Keep .env and the SQLite database private. Do not include either in a public
+  project ZIP or share them with others.

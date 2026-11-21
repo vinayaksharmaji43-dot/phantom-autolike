@@ -1,0 +1,1628 @@
+"""PHANTOM AUTOLIKE Telegram bot.
+Admin-managed FF UID routing, premium emoji message templates, channel publishing,
+support tickets, subscriptions, broadcasts, history and database backup.
+"""
+import os, re, sqlite3, logging, datetime, uuid, asyncio, unicodedata
+from functools import wraps
+from contextlib import contextmanager
+from pathlib import Path
+from types import SimpleNamespace
+from dotenv import load_dotenv
+from telegram import Update, User, InlineKeyboardButton, InlineKeyboardMarkup, MessageEntity
+from telegram.constants import ParseMode, KeyboardButtonStyle
+from telegram.error import BadRequest, TelegramError
+from telegram.ext import (Application, CommandHandler, CallbackQueryHandler,
+    MessageHandler, ContextTypes, filters)
+
+load_dotenv()
+BOT_TOKEN = os.getenv('BOT_TOKEN', '').strip()
+ADMIN_ID = int(os.getenv('ADMIN_ID', '0'))
+CONFIG_ADMIN_IDS = {
+    int(value.strip())
+    for value in os.getenv('ADMIN_IDS', '').split(',')
+    if value.strip()
+}
+DB_ADMIN_IDS = set()
+DB_NAME = os.getenv('DB_NAME', 'phantom_bot.db')
+DEFAULT_CHANNEL_ID = os.getenv('CHANNEL_ID', '').strip()
+DEFAULT_CHANNEL_LINK = os.getenv('CHANNEL_LINK', '').strip()
+logging.basicConfig(level=logging.INFO, format='%(asctime)s %(levelname)s %(name)s: %(message)s')
+logging.getLogger('httpx').setLevel(logging.WARNING)
+log = logging.getLogger('phantom')
+
+
+@contextmanager
+def db():
+    c = sqlite3.connect(DB_NAME)
+    c.row_factory = sqlite3.Row
+    try:
+        yield c
+        c.commit()
+    except Exception:
+        c.rollback()
+        raise
+    finally:
+        c.close()
+
+
+def init_db():
+    with db() as c:
+        c.executescript('''
+        CREATE TABLE IF NOT EXISTS users(user_id INTEGER PRIMARY KEY, username TEXT, full_name TEXT, joined_at TEXT, is_blocked INTEGER DEFAULT 0, last_active TEXT);
+        CREATE TABLE IF NOT EXISTS subscribers(user_id INTEGER PRIMARY KEY, subscribed_at TEXT);
+        CREATE TABLE IF NOT EXISTS tickets(ticket_id TEXT PRIMARY KEY, user_id INTEGER, status TEXT DEFAULT 'open', created_at TEXT, subject TEXT);
+        CREATE TABLE IF NOT EXISTS ticket_messages(id INTEGER PRIMARY KEY AUTOINCREMENT, ticket_id TEXT, sender_id INTEGER, sender_type TEXT, message TEXT, media_type TEXT, media_id TEXT, sent_at TEXT);
+        CREATE TABLE IF NOT EXISTS broadcast_history(id INTEGER PRIMARY KEY AUTOINCREMENT, broadcast_type TEXT, content TEXT, success_count INTEGER, failed_count INTEGER, sent_at TEXT);
+        CREATE TABLE IF NOT EXISTS settings(key TEXT PRIMARY KEY, value TEXT);
+        CREATE TABLE IF NOT EXISTS admin_users(user_id INTEGER PRIMARY KEY, added_by INTEGER NOT NULL, added_at TEXT NOT NULL);
+        CREATE TABLE IF NOT EXISTS scheduled_messages(id INTEGER PRIMARY KEY AUTOINCREMENT, target TEXT NOT NULL, content TEXT NOT NULL, send_at TEXT NOT NULL, status TEXT NOT NULL DEFAULT 'pending', created_by INTEGER NOT NULL, created_at TEXT NOT NULL, sent_at TEXT, error TEXT);
+        CREATE TABLE IF NOT EXISTS ff_accounts(ff_uid TEXT PRIMARY KEY, user_id INTEGER NOT NULL, player_name TEXT, created_at TEXT);
+        CREATE TABLE IF NOT EXISTS emoji_packs(id INTEGER PRIMARY KEY AUTOINCREMENT, pack_link TEXT UNIQUE, pack_name TEXT, emoji_map TEXT, added_at TEXT);
+        CREATE TABLE IF NOT EXISTS message_templates(id INTEGER PRIMARY KEY CHECK(id=1), content TEXT, entities TEXT, media_type TEXT, media_id TEXT, updated_at TEXT);
+        CREATE TABLE IF NOT EXISTS autolike_orders(id INTEGER PRIMARY KEY AUTOINCREMENT, ff_uid TEXT, user_id INTEGER, player_name TEXT, target_likes INTEGER, manual_likes INTEGER NOT NULL DEFAULT 0, status TEXT DEFAULT 'pending', created_at TEXT);
+        CREATE TABLE IF NOT EXISTS order_events(id INTEGER PRIMARY KEY AUTOINCREMENT, order_id INTEGER NOT NULL, event_type TEXT NOT NULL, details TEXT NOT NULL, created_by INTEGER NOT NULL, created_at TEXT NOT NULL);
+        ''')
+        order_columns = {row['name'] for row in c.execute('PRAGMA table_info(autolike_orders)')}
+        if 'manual_likes' not in order_columns:
+            c.execute('ALTER TABLE autolike_orders ADD COLUMN manual_likes INTEGER NOT NULL DEFAULT 0')
+        if DEFAULT_CHANNEL_ID: c.execute("INSERT OR IGNORE INTO settings VALUES('channel_id', ?)", (DEFAULT_CHANNEL_ID,))
+        if DEFAULT_CHANNEL_LINK: c.execute("INSERT OR IGNORE INTO settings VALUES('channel_link', ?)", (DEFAULT_CHANNEL_LINK,))
+        migration_done = c.execute(
+            "SELECT value FROM settings WHERE key='admin_ids_migrated'"
+        ).fetchone()
+        if not migration_done:
+            for user_id in CONFIG_ADMIN_IDS - ({ADMIN_ID} if ADMIN_ID else set()):
+                c.execute(
+                    'INSERT OR IGNORE INTO admin_users(user_id,added_by,added_at) VALUES(?,?,?)',
+                    (user_id, ADMIN_ID, now()))
+            c.execute("INSERT INTO settings(key,value) VALUES('admin_ids_migrated','1')")
+        c.execute("UPDATE scheduled_messages SET status='failed', error='Bot restarted before send completed' WHERE status='sending'")
+        DB_ADMIN_IDS.clear()
+        DB_ADMIN_IDS.update(row['user_id'] for row in c.execute('SELECT user_id FROM admin_users'))
+
+
+def setting(key, default=''):
+    with db() as c:
+        r = c.execute('SELECT value FROM settings WHERE key=?', (key,)).fetchone()
+    return r['value'] if r else default
+
+
+def set_setting(key, value):
+    with db() as c: c.execute('INSERT INTO settings(key,value) VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value', (key, str(value)))
+
+
+def all_admin_ids():
+    return DB_ADMIN_IDS | ({ADMIN_ID} if ADMIN_ID else set())
+
+
+def add_admin_user(user_id, added_by):
+    with db() as c:
+        c.execute('INSERT INTO admin_users(user_id,added_by,added_at) VALUES(?,?,?)', (user_id, added_by, now()))
+    DB_ADMIN_IDS.add(user_id)
+
+
+def is_admin(user_id):
+    return user_id == ADMIN_ID or user_id in DB_ADMIN_IDS
+
+
+def is_owner(user_id):
+    return user_id == ADMIN_ID
+
+
+class AdminContextProxy:
+    def __init__(self, context, args):
+        self._context = context
+        self.args = args
+
+    def __getattr__(self, name):
+        return getattr(self._context, name)
+
+
+class AdminPanelMessageProxy:
+    def __init__(self, context, source_message):
+        self._context = context
+        self._source_message = source_message
+
+    def __getattr__(self, name):
+        return getattr(self._source_message, name)
+
+    async def reply_text(self, text, **kwargs):
+        if 'reply_markup' not in kwargs:
+            if any(self._context.user_data.get(key) for key in
+                   ('pending_admin_command','awaiting_forward','awaiting_template',
+                    'awaiting_broadcast_target','awaiting_broadcast_message')):
+                kwargs['reply_markup']=admin_cancel_keyboard()
+            else:
+                kwargs['reply_markup']=admin_result_keyboard(self._context)
+        return await edit_admin_panel(self._context,text,**kwargs)
+
+    async def reply_document(self, document, filename=None, caption=None, **kwargs):
+        await self._context.bot.send_document(
+            chat_id=self._context.user_data['admin_panel_chat_id'],
+            document=document,
+            filename=filename,
+            caption=caption,
+            **kwargs)
+        return await self.reply_text('✅ Database backup file sent.')
+
+
+def admin_only(fn):
+    @wraps(fn)
+    async def wrapped(update: Update, context: ContextTypes.DEFAULT_TYPE):
+        if not update.effective_user or not is_admin(update.effective_user.id):
+            if update.callback_query: await update.callback_query.answer('Admin only.', show_alert=True)
+            elif update.effective_message: await update.effective_message.reply_text('⛔ Admin only.')
+            return
+        return await fn(update, context)
+    return wrapped
+
+
+def owner_only(fn):
+    @wraps(fn)
+    async def wrapped(update: Update, context: ContextTypes.DEFAULT_TYPE):
+        if not update.effective_user or not is_owner(update.effective_user.id):
+            if update.effective_message:
+                await update.effective_message.reply_text('⛔ Only the original bot owner can manage administrators.')
+            return
+        return await fn(update, context)
+    return wrapped
+
+
+def now(): return datetime.datetime.now(datetime.timezone.utc).isoformat(timespec='seconds')
+
+
+def upsert_user(user):
+    with db() as c:
+        c.execute('''INSERT INTO users(user_id,username,full_name,joined_at,last_active) VALUES(?,?,?,?,?)
+        ON CONFLICT(user_id) DO UPDATE SET username=excluded.username,full_name=excluded.full_name,last_active=excluded.last_active''',
+        (user.id, user.username, user.full_name, now(), now()))
+
+
+def registered_user(uid):
+    with db() as c: return c.execute('SELECT * FROM ff_accounts WHERE ff_uid=?', (str(uid),)).fetchone()
+
+
+def channel_id(): return setting('channel_id', DEFAULT_CHANNEL_ID)
+def channel_link(): return setting('channel_link', DEFAULT_CHANNEL_LINK)
+
+async def membership_ok(user_id, context):
+    cid = channel_id()
+    if not cid: return True
+    try:
+        m = await context.bot.get_chat_member(cid, user_id)
+        return m.status in ('member', 'administrator', 'creator')
+    except Exception as e:
+        log.warning('Membership check failed: %s', e)
+        return None
+
+
+def membership_keyboard(link):
+    rows = []
+    if link:
+        rows.append([InlineKeyboardButton(
+            '📢 Join Channel', url=link, style=KeyboardButtonStyle.SUCCESS)])
+    rows.append([InlineKeyboardButton(
+        '🔄 Verify Membership', callback_data='verify_join',
+        style=KeyboardButtonStyle.PRIMARY)])
+    return InlineKeyboardMarkup(rows)
+
+async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    upsert_user(update.effective_user)
+    membership = True
+    if not is_admin(update.effective_user.id) and channel_id():
+        membership = await membership_ok(update.effective_user.id, context)
+    if membership is not True:
+        link = channel_link()
+        if membership is None:
+            text = ('Welcome to *PHANTOM AUTOLIKE* 🥂\n\n'
+                    'Membership could not be checked right now. Please try again shortly.')
+        else:
+            text = ('Welcome to *PHANTOM AUTOLIKE* 🥂\n\n'
+                    'Join our channel to continue.')
+        await update.message.reply_text(
+            text, reply_markup=membership_keyboard(link), parse_mode=ParseMode.MARKDOWN)
+        return
+    await update.message.reply_text('🥂 *PHANTOM AUTOLIKE*\n\nUse the buttons below to manage updates or contact support.', reply_markup=main_keyboard(update.effective_user.id), parse_mode=ParseMode.MARKDOWN)
+
+
+def main_keyboard(user_id=None):
+    rows = [
+        [InlineKeyboardButton('🔔 Subscribe', callback_data='subscribe', style=KeyboardButtonStyle.SUCCESS),
+         InlineKeyboardButton('🔕 Unsubscribe', callback_data='unsubscribe', style=KeyboardButtonStyle.DANGER)],
+        [InlineKeyboardButton('📋 My orders', callback_data='myorders'),
+         InlineKeyboardButton('💬 Support', callback_data='support', style=KeyboardButtonStyle.PRIMARY)],
+        [InlineKeyboardButton('🆔 My ID', callback_data='myid'),
+         InlineKeyboardButton('ℹ️ Help', callback_data='help', style=KeyboardButtonStyle.PRIMARY)],
+    ]
+    if user_id is not None and is_admin(user_id):
+        rows.append([InlineKeyboardButton(
+            '👑 Admin Panel', callback_data='admin:menu',
+            style=KeyboardButtonStyle.PRIMARY)])
+    return InlineKeyboardMarkup(rows)
+
+async def help_user(update, context):
+    msg = '👤 USER COMMANDS\n/start — Open dashboard\n/help — Help\n/subscribe — Subscribe to updates\n/unsubscribe — Unsubscribe\n/myorders — Check your linked orders\n/support — Contact support\n/myid — Show Telegram ID'
+    await update.effective_message.reply_text(msg, parse_mode=ParseMode.MARKDOWN)
+
+async def subscribe(update, context):
+    uid=update.effective_user.id
+    with db() as c: c.execute('INSERT OR IGNORE INTO subscribers VALUES(?,?)',(uid,now()))
+    await update.effective_message.reply_text('✅ You are subscribed to updates.')
+
+async def unsubscribe(update, context):
+    with db() as c: c.execute('DELETE FROM subscribers WHERE user_id=?',(update.effective_user.id,))
+    await update.effective_message.reply_text('🔕 You are unsubscribed.')
+
+async def myid(update, context): await update.effective_message.reply_text(f'Your Telegram User ID: `{update.effective_user.id}`', parse_mode=ParseMode.MARKDOWN)
+
+async def admin_panel_callbacks(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    q=update.callback_query
+    if not q or not q.message:
+        return
+    if not is_admin(q.from_user.id):
+        await q.answer('Admin only.',show_alert=True)
+        return
+    context.user_data['admin_panel_chat_id']=q.message.chat_id
+    context.user_data['admin_panel_message_id']=q.message.message_id
+    context.user_data['admin_panel_user_id']=q.from_user.id
+    try:
+        await q.answer()
+        await handle_admin_panel_callback(q,context)
+    except TelegramError as exc:
+        log.error('Admin panel button %s failed (%s)',q.data,type(exc).__name__)
+        try:
+            await edit_admin_panel(
+                context,
+                '⚠️ This button action could not be completed. Try again or send /admin.',
+                reply_markup=admin_result_keyboard(context))
+        except TelegramError as report_exc:
+            log.error('Could not show admin panel error (%s)',type(report_exc).__name__)
+
+
+async def callbacks(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    q=update.callback_query
+    await q.answer()
+    if q.data=='myorders':
+        await send_my_orders(q.message, q.from_user.id)
+    elif q.data=='verify_join':
+        membership=await membership_ok(q.from_user.id, context)
+        if membership is True:
+            await q.message.edit_text('✅ Membership verified. Send /start.')
+        elif membership is False:
+            await q.message.edit_text(
+                'Please join the channel first, then verify again.',
+                reply_markup=membership_keyboard(channel_link()))
+        else:
+            await q.message.edit_text(
+                'Membership could not be checked right now. Please try again shortly.',
+                reply_markup=membership_keyboard(channel_link()))
+    elif q.data=='subscribe':
+        with db() as c: c.execute('INSERT OR IGNORE INTO subscribers VALUES(?,?)',(q.from_user.id,now()))
+        await q.answer('Subscribed!', show_alert=True)
+    elif q.data=='unsubscribe':
+        with db() as c: c.execute('DELETE FROM subscribers WHERE user_id=?',(q.from_user.id,))
+        await q.answer('Unsubscribed.', show_alert=True)
+    elif q.data=='myid': await q.message.reply_text(f'Telegram User ID: `{q.from_user.id}`',parse_mode=ParseMode.MARKDOWN)
+    elif q.data=='help': await q.message.reply_text('Use /help for user commands.')
+    elif q.data=='support': await q.message.reply_text('Send your support message here. A ticket will be created automatically.')
+    elif q.data.startswith('ticketreply:') and is_admin(q.from_user.id):
+        tid=q.data.split(':',1)[1]; context.user_data['reply_ticket']=tid
+        await q.message.reply_text(f'Send the reply for ticket {tid}.')
+
+async def create_ticket_message(update, context):
+    m=update.effective_message; user=update.effective_user
+    body=m.text or m.caption or '[media]'
+    media_type='text'; media_id=None
+    if m.photo: media_type='photo'; media_id=m.photo[-1].file_id
+    elif m.video: media_type='video'; media_id=m.video.file_id
+    elif m.document: media_type='document'; media_id=m.document.file_id
+    with db() as c:
+        row=c.execute("SELECT ticket_id FROM tickets WHERE user_id=? AND status IN ('open','pending_user') ORDER BY created_at DESC LIMIT 1",(user.id,)).fetchone()
+        if row: tid=row['ticket_id']
+        else:
+            tid='TICK-'+uuid.uuid4().hex[:8].upper()
+            c.execute('INSERT INTO tickets VALUES(?,?,\'open\',?,?)',(tid,user.id,now(),body[:50]))
+        c.execute('INSERT INTO ticket_messages(ticket_id,sender_id,sender_type,message,media_type,media_id,sent_at) VALUES(?,?,?,?,?,?,?)',(tid,user.id,'user',body,media_type,media_id,now()))
+    if not is_admin(user.id):
+        kb=InlineKeyboardMarkup([[InlineKeyboardButton('↩️ Reply to ticket',callback_data=f'ticketreply:{tid}')]])
+        cap=f'🎫 Support ticket {tid}\nFrom: {user.full_name} ({user.id})\n\n{body}'
+        notified=False
+        for admin_id in sorted(all_admin_ids()):
+            try:
+                if media_type=='photo': await context.bot.send_photo(admin_id,media_id,caption=cap,reply_markup=kb)
+                elif media_type=='video': await context.bot.send_video(admin_id,media_id,caption=cap,reply_markup=kb)
+                elif media_type=='document': await context.bot.send_document(admin_id,media_id,caption=cap,reply_markup=kb)
+                else: await context.bot.send_message(admin_id,cap,reply_markup=kb)
+                notified=True
+            except Exception as e:
+                log.exception('Ticket notify failed for admin %s: %s',admin_id,e)
+        if notified: await m.reply_text(f'✅ Your support message was sent. Ticket: {tid}')
+        else: await m.reply_text('Your ticket was saved, but admin notification failed.')
+
+
+def broadcast_message_summary(message):
+    return message.text or message.caption or '[Telegram media/message]'
+
+
+async def admin_broadcast_flow_reply(context,message,text,waiting=False):
+    reply_markup=(
+        broadcast_target_keyboard()
+        if context.user_data.get('awaiting_broadcast_target')
+        else admin_cancel_keyboard() if waiting
+        else admin_result_keyboard(context))
+    if context.user_data.get('admin_panel_message_id'):
+        await edit_admin_panel(context,text,reply_markup=reply_markup)
+    else:
+        await message.reply_text(text,reply_markup=reply_markup)
+
+
+async def handle_admin_broadcast_input(update,context):
+    user=update.effective_user
+    message=update.effective_message
+    if not user or not is_admin(user.id):
+        return False
+    data=context.user_data
+    if data.get('awaiting_broadcast_target'):
+        raw_target=(message.text or '').strip()
+        target=normalize_broadcast_target(raw_target)
+        if target is None:
+            await admin_broadcast_flow_reply(
+                context,message,
+                f'"{raw_target[:60]}" is not a target. Tap a target button, or send all, subscribers, channel, or both.',
+                waiting=True)
+            data['broadcast_flow_last_message_id']=message.message_id
+            return True
+        data.pop('awaiting_broadcast_target',None)
+        data['broadcast_target']=target
+        data['awaiting_broadcast_message']=True
+        await admin_broadcast_flow_reply(
+            context,message,
+            f'Now send any text, photo, video, document, sticker, or other Telegram message to broadcast to {data["broadcast_target"]}.',
+            waiting=True)
+        data['broadcast_flow_last_message_id']=message.message_id
+        return True
+    if not data.get('awaiting_broadcast_message'):
+        return False
+
+    target=data.pop('broadcast_target')
+    data.pop('awaiting_broadcast_message',None)
+    ok,failed=await deliver_message_to_target(
+        context.bot,target,message.chat_id,message.message_id)
+    with db() as c:
+        c.execute(
+            'INSERT INTO broadcast_history(broadcast_type,content,success_count,failed_count,sent_at) VALUES(?,?,?,?,?)',
+            (target,broadcast_message_summary(message)[:200],ok,failed,now()))
+    await admin_broadcast_flow_reply(
+        context,message,
+        f'📣 Broadcast finished for {target}.\nSuccess: {ok}\nFailed: {failed}')
+    data['broadcast_flow_last_message_id']=message.message_id
+    return True
+
+
+async def handle_any_admin_broadcast_message(update,context):
+    message=update.message
+    if not message or not update.effective_user or not is_admin(update.effective_user.id):
+        return
+    if context.user_data.pop('broadcast_flow_last_message_id',None)==message.message_id:
+        return
+    await handle_admin_broadcast_input(update,context)
+
+
+async def handle_message(update, context):
+    user=update.effective_user; m=update.effective_message
+    if not user: return
+    upsert_user(user)
+    if is_admin(user.id):
+        if await handle_admin_broadcast_input(update,context):
+            return
+        if context.user_data.get('awaiting_forward'):
+            if not m.reply_to_message:
+                await edit_admin_panel(
+                    context,
+                    'Reply to the source message to forward it, or cancel from the panel.',
+                    reply_markup=admin_cancel_keyboard())
+                return
+            context.user_data.pop('awaiting_forward', None)
+            panel_message=AdminPanelMessageProxy(context,m)
+            panel_update=SimpleNamespace(
+                message=panel_message,
+                effective_message=panel_message,
+                effective_user=user,
+                effective_chat=update.effective_chat,
+                callback_query=None)
+            await ADMIN_COMMAND_HANDLERS['forward'](
+                panel_update,AdminContextProxy(context,[]))
+            return
+        pending_command=context.user_data.pop('pending_admin_command', None)
+        if pending_command:
+            args=(m.text or m.caption or '').split()
+            panel_message=AdminPanelMessageProxy(context,m)
+            panel_update=SimpleNamespace(
+                message=panel_message,
+                effective_message=panel_message,
+                effective_user=user,
+                effective_chat=update.effective_chat,
+                callback_query=None)
+            await ADMIN_COMMAND_HANDLERS[pending_command](
+                panel_update,AdminContextProxy(context,args))
+            return
+        if context.user_data.pop('awaiting_template',False):
+            if not m.text and not m.caption:
+                context.user_data['awaiting_template']=True
+                if context.user_data.get('admin_panel_message_id'):
+                    await edit_admin_panel(
+                        context,
+                        'Please send a text message (optionally with a photo/video/document).',
+                        reply_markup=admin_cancel_keyboard())
+                else:
+                    await m.reply_text('Please send a text message (optionally with a photo/video/document).')
+                return
+            content=m.text or m.caption or ''
+            entities=m.entities or m.caption_entities or []
+            # Save entity offsets exactly as Telegram supplied them.
+            import json
+            ents=[{'type':e.type,'offset':e.offset,'length':e.length,'custom_emoji_id':e.custom_emoji_id,'url':e.url,'user':e.user.to_dict() if e.user else None,'language':e.language} for e in entities]
+            mt='text'; mid=None
+            if m.photo: mt='photo'; mid=m.photo[-1].file_id
+            elif m.video: mt='video'; mid=m.video.file_id
+            elif m.document: mt='document'; mid=m.document.file_id
+            with db() as c: c.execute('INSERT INTO message_templates(id,content,entities,media_type,media_id,updated_at) VALUES(1,?,?,?,?,?) ON CONFLICT(id) DO UPDATE SET content=excluded.content,entities=excluded.entities,media_type=excluded.media_type,media_id=excluded.media_id,updated_at=excluded.updated_at',(content,json.dumps(ents),mt,mid,now()))
+            if context.user_data.get('admin_panel_message_id'):
+                await edit_admin_panel(
+                    context,
+                    '✅ Message template saved. Use Send by UID to deliver it.',
+                    reply_markup=admin_result_keyboard(context))
+            else:
+                await m.reply_text('✅ Message template saved. Use /senduid FF_UID to deliver it.')
+            return
+        if 'reply_ticket' in context.user_data:
+            tid=context.user_data.pop('reply_ticket'); row=None
+            with db() as c:
+                row=c.execute('SELECT user_id FROM tickets WHERE ticket_id=?',(tid,)).fetchone()
+                c.execute('INSERT INTO ticket_messages(ticket_id,sender_id,sender_type,message,sent_at) VALUES(?,?,?,?,?)',(tid,user.id,'admin',m.text or m.caption or '[media]',now()))
+                c.execute("UPDATE tickets SET status='pending_user' WHERE ticket_id=?",(tid,))
+            if row:
+                try: await context.bot.copy_message(row['user_id'],m.chat_id,m.message_id); await m.reply_text(f'✅ Reply sent for {tid}.')
+                except Exception as e: await m.reply_text(f'❌ Could not send reply: {e}')
+            return
+        # Admin's ordinary messages are not treated as customer tickets.
+        return
+    await create_ticket_message(update,context)
+
+def admin_help_text():
+    descriptions = {
+        'admin': '— Open or reuse the dashboard.',
+        'adminhelp': '— Show this command list.',
+        'addadmin': 'USER_ID — Add an administrator (original owner only).',
+        'removeadmin': 'USER_ID — Remove a database administrator (original owner only).',
+        'listadmins': '— List administrators (original owner only).',
+        'registeruid': 'FF_UID USER_TG_ID PLAYER_NAME — Link a UID to its buyer.',
+        'unregisteruid': 'FF_UID — Remove a UID registration.',
+        'uidinfo': 'FF_UID — Show the registered owner for a UID.',
+        'setautolike': 'FF_UID LIKES USER_TG_ID PLAYER_NAME — Record an order.',
+        'updatelikes': 'FF_UID LIKES — Record admin-reported progress.',
+        'completeautolike': 'FF_UID — Manually mark an order complete.',
+        'stopautolike': 'FF_UID — Stop the active order.',
+        'orderstatus': 'FF_UID — Show order status.',
+        'addemojipack': 'PACK_LINK — Read and save an emoji pack.',
+        'listemojipacks': '— List saved emoji pack links.',
+        'setmessage': '— Then send the text or media template to save/replace it.',
+        'senduid': 'FF_UID — Send the saved template to the registered owner.',
+        'forwarduid': 'FF_UID — Send the template to the owner and forward that exact message to the channel.',
+        'send': 'USER_TG_ID MESSAGE — Send a direct message.',
+        'setchannel': 'CHANNEL_LINK or CHANNEL_ID INVITE_LINK — Configure the channel.',
+        'channelinfo': '— Show channel details and bot permissions.',
+        'testchannel': '— Test the bot’s channel posting permission.',
+        'broadcast': 'subscribers|all|channel|both MESSAGE — Send text directly, or provide just a target and then send any message/media.',
+        'schedule': 'subscribers|channel|both YYYY-MM-DDTHH:MM MESSAGE — Schedule a message.',
+        'scheduled': '— List scheduled messages.',
+        'cancelschedule': 'MESSAGE_ID — Cancel a pending message.',
+        'stats': '— Show bot and order statistics.',
+        'users': '— List user records.',
+        'tickets': '— List support tickets.',
+        'history': '— Show broadcast history.',
+        'backup': '— Create and download a SQLite backup.',
+        'forward': '— Reply to a source message to forward it to the channel.',
+    }
+    return '👑 ADMIN COMMANDS\n' + '\n'.join(
+        f'/{command} {description}'
+        for command, description in descriptions.items()
+        if command in ADMIN_COMMAND_HANDLERS)
+
+
+@admin_only
+async def admin_help(update,context):
+    clear_admin_flow(context)
+    await show_admin_panel(update,context,admin_help_text())
+
+@admin_only
+async def admin_dashboard(update,context):
+    clear_admin_flow(context)
+    await show_admin_panel(update,context,'👑 PHANTOM ADMIN DASHBOARD\nChoose a section below.')
+
+
+@owner_only
+async def add_admin(update, context):
+    if len(context.args) != 1 or not context.args[0].isdigit():
+        return await update.message.reply_text('Usage: /addadmin USER_ID')
+    user_id = int(context.args[0])
+    if user_id <= 0:
+        return await update.message.reply_text('USER_ID must be a positive numeric Telegram ID.')
+    if is_admin(user_id):
+        return await update.message.reply_text('That user is already an administrator.')
+    add_admin_user(user_id, update.effective_user.id)
+    await update.message.reply_text(f'✅ Admin added: {user_id}. They should send /start to the bot.')
+
+
+@owner_only
+async def remove_admin(update, context):
+    if len(context.args) != 1 or not context.args[0].isdigit():
+        return await update.message.reply_text('Usage: /removeadmin USER_ID')
+    user_id = int(context.args[0])
+    if user_id == ADMIN_ID:
+        return await update.message.reply_text('The original owner cannot be removed.')
+    with db() as c:
+        cur = c.execute('DELETE FROM admin_users WHERE user_id=?', (user_id,))
+    DB_ADMIN_IDS.discard(user_id)
+    if cur.rowcount:
+        await update.message.reply_text(f'✅ Admin removed: {user_id}.')
+    else:
+        await update.message.reply_text('That user is not a database administrator.')
+
+
+@owner_only
+async def list_admins(update, context):
+    added = sorted(DB_ADMIN_IDS - ({ADMIN_ID} if ADMIN_ID else set()))
+    lines = [f'👑 Owner: {ADMIN_ID}']
+    lines.extend(f'🛡️ Admin: {user_id}' for user_id in added)
+    await update.message.reply_text('ADMINISTRATORS\n' + '\n'.join(lines))
+
+
+ADMIN_PANEL_CATEGORIES = {
+    'orders': (
+        ('🆔 Register UID', 'registeruid'),
+        ('🗑️ Unregister UID', 'unregisteruid'),
+        ('🔍 UID info', 'uidinfo'),
+        ('💎 New AutoLike order', 'setautolike'),
+        ('📈 Update likes', 'updatelikes'),
+        ('✅ Complete order', 'completeautolike'),
+        ('🛑 Stop order', 'stopautolike'),
+        ('📋 Order status', 'orderstatus'),
+    ),
+    'messages': (
+        ('✉️ Set template', 'setmessage'),
+        ('📤 Send by UID', 'senduid'),
+        ('↗️ Send and forward by UID', 'forwarduid'),
+        ('🌈 Add emoji pack', 'addemojipack'),
+        ('🎨 List emoji packs', 'listemojipacks'),
+        ('💬 Direct message', 'send'),
+        ('📣 Broadcast', 'broadcast'),
+        ('⏰ Schedule message', 'schedule'),
+        ('🗓️ Scheduled list', 'scheduled'),
+        ('❌ Cancel scheduled', 'cancelschedule'),
+    ),
+    'channel': (
+        ('📢 Set channel', 'setchannel'),
+        ('ℹ️ Channel info', 'channelinfo'),
+        ('🧪 Test posting', 'testchannel'),
+        ('↪️ Forward message', 'forward'),
+    ),
+    'reports': (
+        ('📊 Statistics', 'stats'),
+        ('👥 Users', 'users'),
+        ('🎫 Tickets', 'tickets'),
+        ('📜 Broadcast history', 'history'),
+        ('💾 Database backup', 'backup'),
+        ('🛠️ Command list', 'adminhelp'),
+    ),
+}
+
+OWNER_PANEL_COMMANDS = (
+    ('➕ Add admin', 'addadmin'),
+    ('➖ Remove admin', 'removeadmin'),
+    ('👑 List admins', 'listadmins'),
+)
+
+ADMIN_PANEL_PROMPTS = {
+    'registeruid': 'Send: FF_UID USER_TG_ID PLAYER_NAME',
+    'unregisteruid': 'Send the Free Fire UID to unregister.',
+    'uidinfo': 'Send the Free Fire UID to look up.',
+    'setautolike': 'Send: FF_UID LIKES USER_TG_ID PLAYER_NAME',
+    'updatelikes': 'Send: FF_UID MANUALLY_REPORTED_LIKES',
+    'completeautolike': 'Send the UID for the order manually marked complete.',
+    'stopautolike': 'Send the Free Fire UID whose active order should be stopped.',
+    'orderstatus': 'Send the Free Fire UID to check.',
+    'addemojipack': 'Send the Telegram custom-emoji pack link.',
+    'senduid': 'Send the Free Fire UID whose saved template should be sent.',
+    'forwarduid': 'Send the Free Fire UID whose saved template should be sent and forwarded.',
+    'setchannel': 'Send a public channel link, or: CHANNEL_ID JOIN_LINK',
+    'broadcast': 'First choose subscribers, all, channel, or both; then send any text or media message.',
+    'send': 'Send: USER_TG_ID MESSAGE',
+    'schedule': 'Send: subscribers|channel|both YYYY-MM-DDTHH:MM MESSAGE (local time)',
+    'cancelschedule': 'Send the scheduled message ID to cancel.',
+    'addadmin': 'Send the new admin’s numeric Telegram user ID.',
+    'removeadmin': 'Send the database admin’s numeric Telegram user ID to remove.',
+}
+
+ADMIN_PANEL_DIRECT_COMMANDS = {
+    'adminhelp', 'listemojipacks', 'setmessage', 'channelinfo',
+    'testchannel', 'stats', 'users', 'tickets', 'history', 'backup',
+    'scheduled', 'listadmins',
+}
+
+ADMIN_PANEL_ACTIONS = {
+    'orders': '📦 UID & Orders',
+    'messages': '✉️ Messages & Emoji',
+    'channel': '📢 Channel',
+    'reports': '📊 Reports',
+}
+
+
+def admin_keyboard(user_id):
+    rows = [
+        [InlineKeyboardButton(
+            label, callback_data=f'admin:category:{category}',
+            style=KeyboardButtonStyle.PRIMARY)]
+        for category, label in ADMIN_PANEL_ACTIONS.items()
+    ]
+    if is_owner(user_id):
+        rows.append([InlineKeyboardButton(
+            '🔐 Admin permissions', callback_data='admin:category:owner',
+            style=KeyboardButtonStyle.PRIMARY)])
+    return InlineKeyboardMarkup(rows)
+
+
+def admin_button_style(command):
+    if command in {'removeadmin', 'unregisteruid', 'stopautolike', 'cancelschedule'}:
+        return KeyboardButtonStyle.DANGER
+    if command in {'registeruid', 'setautolike', 'completeautolike', 'addadmin', 'testchannel'}:
+        return KeyboardButtonStyle.SUCCESS
+    return KeyboardButtonStyle.PRIMARY
+
+
+def admin_category_keyboard(category, user_id):
+    if category == 'owner':
+        commands = OWNER_PANEL_COMMANDS if is_owner(user_id) else ()
+        title = '🔐 ADMIN PERMISSIONS'
+    else:
+        commands = ADMIN_PANEL_CATEGORIES.get(category, ())
+        title = ADMIN_PANEL_ACTIONS.get(category,'ADMIN MENU')
+    rows = [
+        [
+            InlineKeyboardButton(
+                label,
+                callback_data=f'admin:cmd:{command}',
+                style=admin_button_style(command))
+            for label, command in commands[index:index + 2]
+        ]
+        for index in range(0, len(commands), 2)
+    ]
+    rows.append([InlineKeyboardButton('⬅️ Main menu', callback_data='admin:menu')])
+    return title, InlineKeyboardMarkup(rows)
+
+
+def admin_cancel_keyboard():
+    return InlineKeyboardMarkup([[
+        InlineKeyboardButton('Cancel', callback_data='admin:cancel', style=KeyboardButtonStyle.DANGER),
+        InlineKeyboardButton('Back to panel', callback_data='admin:menu', style=KeyboardButtonStyle.PRIMARY),
+    ]])
+
+
+def broadcast_target_keyboard():
+    return InlineKeyboardMarkup([
+        [
+            InlineKeyboardButton(
+                '👥 All users', callback_data='admin:broadcast:target:all',
+                style=KeyboardButtonStyle.SUCCESS),
+            InlineKeyboardButton(
+                '🔔 Subscribers', callback_data='admin:broadcast:target:subscribers',
+                style=KeyboardButtonStyle.PRIMARY),
+        ],
+        [
+            InlineKeyboardButton(
+                '📢 Channel', callback_data='admin:broadcast:target:channel',
+                style=KeyboardButtonStyle.PRIMARY),
+            InlineKeyboardButton(
+                '🌐 Both', callback_data='admin:broadcast:target:both',
+                style=KeyboardButtonStyle.PRIMARY),
+        ],
+        [InlineKeyboardButton(
+            '❌ Cancel', callback_data='admin:cancel',
+            style=KeyboardButtonStyle.DANGER)],
+    ])
+
+
+def normalize_broadcast_target(value):
+    target=' '.join((value or '').casefold().split())
+    aliases={
+        'all':'all','user':'all','users':'all','all user':'all','all users':'all',
+        'everyone':'all','everybody':'all','sabko':'all','sab ko':'all','sabhi':'all',
+        'subscriber':'subscribers','subscribers':'subscribers','sub':'subscribers',
+        'channel':'channel','channels':'channel',
+        'both':'both','channel and subscribers':'both','subscribers and channel':'both',
+    }
+    return aliases.get(target)
+
+
+def admin_result_keyboard(context):
+    category=context.user_data.get('admin_panel_category','main')
+    if category in ADMIN_PANEL_CATEGORIES or category=='owner':
+        back=InlineKeyboardButton(
+            '⬅️ Back',
+            callback_data=f'admin:category:{category}',
+            style=KeyboardButtonStyle.PRIMARY)
+    else:
+        back=InlineKeyboardButton(
+            '⬅️ Back to panel', callback_data='admin:menu',
+            style=KeyboardButtonStyle.PRIMARY)
+    return InlineKeyboardMarkup([[
+        back,
+        InlineKeyboardButton(
+            '🏠 Main Menu', callback_data='admin:menu',
+            style=KeyboardButtonStyle.PRIMARY),
+    ]])
+
+
+async def edit_admin_panel(context,text,**kwargs):
+    chat_id=context.user_data.get('admin_panel_chat_id')
+    message_id=context.user_data.get('admin_panel_message_id')
+    if chat_id is None or message_id is None:
+        raise RuntimeError('Admin panel message is not initialized.')
+    if 'reply_markup' not in kwargs:
+        user_id=context.user_data.get('admin_panel_user_id')
+        if user_id is not None:
+            kwargs['reply_markup']=admin_result_keyboard(context)
+    try:
+        return await context.bot.edit_message_text(
+            chat_id=chat_id,message_id=message_id,text=text,**kwargs)
+    except BadRequest as e:
+        if 'message is not modified' not in str(e).lower():
+            raise
+        if 'reply_markup' in kwargs:
+            try:
+                return await context.bot.edit_message_reply_markup(
+                    chat_id=chat_id,message_id=message_id,
+                    reply_markup=kwargs['reply_markup'])
+            except BadRequest as markup_error:
+                if 'message is not modified' not in str(markup_error).lower():
+                    raise
+        return None
+
+
+async def show_admin_panel(update,context,text):
+    chat_id=update.effective_message.chat_id
+    context.user_data['admin_panel_user_id']=update.effective_user.id
+    keyboard=admin_keyboard(update.effective_user.id)
+    if context.user_data.get('admin_panel_chat_id')==chat_id and context.user_data.get('admin_panel_message_id'):
+        try:
+            await edit_admin_panel(context,text,reply_markup=keyboard)
+        except BadRequest as e:
+            if 'message to edit not found' not in str(e).lower():
+                raise
+        else:
+            context.user_data['admin_panel_category']='main'
+            return
+    message=await update.effective_message.reply_text(text,reply_markup=keyboard)
+    context.user_data['admin_panel_chat_id']=message.chat_id
+    context.user_data['admin_panel_message_id']=message.message_id
+    context.user_data['admin_panel_category']='main'
+
+
+def clear_admin_flow(context):
+    for key in (
+            'pending_admin_command','awaiting_forward','awaiting_template',
+            'awaiting_broadcast_target','awaiting_broadcast_message',
+            'broadcast_target','broadcast_flow_last_message_id','reply_ticket'):
+        context.user_data.pop(key,None)
+
+
+async def handle_admin_panel_callback(q, context):
+    action = q.data.removeprefix('admin:')
+    if action in ('cancel','menu') or action.startswith(('category:','cmd:')):
+        clear_admin_flow(context)
+    if action == 'cancel':
+        category=context.user_data.get('admin_panel_category','main')
+        text,keyboard=admin_category_keyboard(category,q.from_user.id) if category!='main' else ('👑 PHANTOM ADMIN DASHBOARD\nChoose a section below.',admin_keyboard(q.from_user.id))
+        await edit_admin_panel(context,'Cancelled.\n\n'+text,reply_markup=keyboard)
+        return
+    if action == 'menu':
+        context.user_data['admin_panel_category']='main'
+        await edit_admin_panel(
+            context,'👑 PHANTOM ADMIN DASHBOARD\nChoose a section below.',
+            reply_markup=admin_keyboard(q.from_user.id))
+        return
+    if action.startswith('category:'):
+        category = action.removeprefix('category:')
+        if category == 'owner' and not is_owner(q.from_user.id):
+            await edit_admin_panel(context,'⛔ Only the original owner can manage administrators.')
+            return
+        if category not in ADMIN_PANEL_CATEGORIES and category != 'owner':
+            await edit_admin_panel(context,'Unknown admin panel section.')
+            return
+        context.user_data['admin_panel_category']=category
+        title, keyboard = admin_category_keyboard(category, q.from_user.id)
+        await edit_admin_panel(context,title, reply_markup=keyboard)
+        return
+    if action.startswith('broadcast:target:'):
+        target=normalize_broadcast_target(
+            action.removeprefix('broadcast:target:'))
+        if target is None:
+            await edit_admin_panel(
+                context,'Unknown broadcast target. Choose one of the buttons below.',
+                reply_markup=broadcast_target_keyboard())
+            return
+        context.user_data.pop('awaiting_broadcast_target',None)
+        context.user_data['broadcast_target']=target
+        context.user_data['awaiting_broadcast_message']=True
+        await edit_admin_panel(
+            context,
+            f'Now send any text, photo, video, document, sticker, or other Telegram message to broadcast to {target}.',
+            reply_markup=admin_cancel_keyboard())
+        return
+    if not action.startswith('cmd:'):
+        await edit_admin_panel(context,'Unknown admin panel action.')
+        return
+
+    command = action.removeprefix('cmd:')
+    if command not in ADMIN_COMMAND_HANDLERS:
+        await edit_admin_panel(context,'This command is not available in the admin panel.')
+        return
+    if command in ('addadmin','removeadmin','listadmins') and not is_owner(q.from_user.id):
+        await edit_admin_panel(context,'⛔ Only the original owner can manage administrators.')
+        return
+    if command == 'forward':
+        context.user_data['awaiting_forward'] = True
+        await edit_admin_panel(
+            context,
+            'Reply to the source message with any text to forward it to the configured channel.',
+            reply_markup=admin_cancel_keyboard())
+    elif command == 'broadcast':
+        context.user_data['awaiting_broadcast_target']=True
+        await edit_admin_panel(
+            context,
+            'Choose who should receive the next message:',
+            reply_markup=broadcast_target_keyboard())
+    elif command in ADMIN_PANEL_DIRECT_COMMANDS:
+        panel_message=AdminPanelMessageProxy(context,q.message)
+        panel_update = SimpleNamespace(
+            message=panel_message,
+            effective_message=panel_message,
+            effective_user=q.from_user,
+            effective_chat=q.message.chat,
+            callback_query=None)
+        await ADMIN_COMMAND_HANDLERS[command](
+            panel_update, AdminContextProxy(context, []))
+    else:
+        context.user_data['pending_admin_command'] = command
+        await edit_admin_panel(
+            context,
+            ADMIN_PANEL_PROMPTS[command],
+            reply_markup=admin_cancel_keyboard())
+
+@admin_only
+async def register_uid(update,context):
+    a=context.args
+    if len(a)<3: return await update.message.reply_text('Usage: /registeruid FF_UID USER_TG_ID PLAYER_NAME')
+    uid=a[0]
+    if not uid.isdigit(): return await update.message.reply_text('FF_UID must be numeric.')
+    if not a[1].isdigit() or int(a[1]) <= 0: return await update.message.reply_text('USER_TG_ID must be a positive numeric Telegram ID.')
+    target=int(a[1]); name=' '.join(a[2:])
+    existing=registered_user(uid)
+    with db() as c: c.execute('INSERT INTO ff_accounts(ff_uid,user_id,player_name,created_at) VALUES(?,?,?,?) ON CONFLICT(ff_uid) DO UPDATE SET user_id=excluded.user_id,player_name=excluded.player_name,created_at=excluded.created_at',(uid,target,name,now()))
+    action='updated' if existing else 'registered'
+    await update.message.reply_text(f'✅ UID {uid} {action} for Telegram user {target} ({name}).')
+
+@admin_only
+async def unregister_uid(update,context):
+    if len(context.args)!=1: return await update.message.reply_text('Usage: /unregisteruid FF_UID')
+    if not context.args[0].isdigit(): return await update.message.reply_text('FF_UID must be numeric.')
+    with db() as c: cur=c.execute('DELETE FROM ff_accounts WHERE ff_uid=?',(context.args[0],))
+    await update.message.reply_text('✅ UID registration removed.' if cur.rowcount else 'UID not found.')
+
+@admin_only
+async def uid_info(update,context):
+    if len(context.args)!=1: return await update.message.reply_text('Usage: /uidinfo FF_UID')
+    if not context.args[0].isdigit(): return await update.message.reply_text('FF_UID must be numeric.')
+    r=registered_user(context.args[0])
+    if not r: return await update.message.reply_text('UID is not registered.')
+    await update.message.reply_text(f"UID: {r['ff_uid']}\nOwner Telegram ID: {r['user_id']}\nPlayer: {r['player_name'] or 'Not set'}")
+
+@admin_only
+async def set_autolike(update,context):
+    a=context.args
+    if len(a)<4: return await update.message.reply_text('Usage: /setautolike FF_UID LIKES USER_TG_ID PLAYER_NAME')
+    uid=a[0]
+    if not uid.isdigit(): return await update.message.reply_text('FF_UID must be numeric.')
+    try: likes=int(a[1]); target=int(a[2])
+    except ValueError: return await update.message.reply_text('LIKES and USER_TG_ID must be numbers.')
+    if likes <= 0 or target <= 0: return await update.message.reply_text('LIKES and USER_TG_ID must be positive.')
+    name=' '.join(a[3:])
+    with db() as c:
+        c.execute('INSERT INTO ff_accounts(ff_uid,user_id,player_name,created_at) VALUES(?,?,?,?) ON CONFLICT(ff_uid) DO UPDATE SET user_id=excluded.user_id,player_name=excluded.player_name',(uid,target,name,now()))
+        cur=c.execute('INSERT INTO autolike_orders(ff_uid,user_id,player_name,target_likes,created_at) VALUES(?,?,?,?,?)',(uid,target,name,likes,now()))
+        c.execute('INSERT INTO order_events(order_id,event_type,details,created_by,created_at) VALUES(?,?,?,?,?)',(cur.lastrowid,'registered',f'Target: {likes}',update.effective_user.id,now()))
+    note=(f'🥂 PHANTOM AUTOLIKE ORDER\n\nPlayer: {name}\nFF UID: {uid}\n'
+          f'Target likes: {likes:,}\nStatus: Order registered\n'
+          'Likes are not automatically delivered by this bot.')
+    try: await context.bot.send_message(target,note)
+    except Exception as e: return await update.message.reply_text(f'Order saved, but buyer DM failed: {e}')
+    await update.message.reply_text('✅ Order registered and buyer notified. No likes have been delivered by the bot.')
+
+
+@admin_only
+async def update_likes(update, context):
+    if len(context.args)!=2 or not context.args[0].isdigit() or not context.args[1].isdigit():
+        return await update.message.reply_text('Usage: /updatelikes FF_UID MANUALLY_REPORTED_LIKES')
+    uid,likes=context.args[0],int(context.args[1])
+    with db() as c:
+        order=c.execute("SELECT * FROM autolike_orders WHERE ff_uid=? AND status IN ('pending','in_progress') ORDER BY id DESC LIMIT 1",(uid,)).fetchone()
+        if not order: return await update.message.reply_text('No active order found for this UID.')
+        if likes < order['manual_likes'] or likes > order['target_likes']:
+            return await update.message.reply_text(f"Reported likes must be between {order['manual_likes']} and {order['target_likes']}.")
+        c.execute("UPDATE autolike_orders SET manual_likes=?,status='in_progress' WHERE id=?",(likes,order['id']))
+        c.execute('INSERT INTO order_events(order_id,event_type,details,created_by,created_at) VALUES(?,?,?,?,?)',(order['id'],'manual_progress',f'Reported {likes} of {order["target_likes"]}',update.effective_user.id,now()))
+    notice=(f'📈 Order progress update for FF UID {uid}: admin-reported {likes:,} of '
+            f'{order["target_likes"]:,} likes. Please verify in-game. The bot does not deliver or verify likes.')
+    try: await context.bot.send_message(order['user_id'],notice)
+    except Exception as e: log.warning('Progress notice failed for order %s: %s',order['id'],e)
+    await update.message.reply_text('✅ Manual progress recorded. Buyer notice attempted; this bot does not deliver likes.')
+
+
+@admin_only
+async def complete_autolike(update, context):
+    if len(context.args)!=1 or not context.args[0].isdigit():
+        return await update.message.reply_text('Usage: /completeautolike FF_UID')
+    uid=context.args[0]
+    with db() as c:
+        order=c.execute("SELECT * FROM autolike_orders WHERE ff_uid=? AND status IN ('pending','in_progress') ORDER BY id DESC LIMIT 1",(uid,)).fetchone()
+        if not order: return await update.message.reply_text('No active order found for this UID.')
+        c.execute("UPDATE autolike_orders SET status='completed' WHERE id=?",(order['id'],))
+        c.execute('INSERT INTO order_events(order_id,event_type,details,created_by,created_at) VALUES(?,?,?,?,?)',(order['id'],'manually_completed','Admin marked order complete',update.effective_user.id,now()))
+    notice=(f'✅ An admin manually marked your order for FF UID {uid} as complete. '
+            'The bot cannot independently verify or deliver likes.')
+    try:
+        await context.bot.send_message(order['user_id'],notice)
+        notify_result='Buyer notified.'
+    except Exception as e:
+        log.warning('Completion notice failed for order %s: %s',order['id'],e)
+        notify_result=f'Buyer notification failed: {e}'
+    await update.message.reply_text(
+        f'✅ Order marked complete manually. No automatic delivery or verification was performed. {notify_result}')
+
+@admin_only
+async def stop_autolike(update,context):
+    if len(context.args)!=1 or not context.args[0].isdigit(): return await update.message.reply_text('Usage: /stopautolike FF_UID')
+    with db() as c:
+        r=c.execute("SELECT id,user_id FROM autolike_orders WHERE ff_uid=? AND status IN ('pending','in_progress') ORDER BY id DESC LIMIT 1",(context.args[0],)).fetchone()
+        if r:
+            c.execute("UPDATE autolike_orders SET status='stopped' WHERE id=?",(r['id'],))
+            c.execute('INSERT INTO order_events(order_id,event_type,details,created_by,created_at) VALUES(?,?,?,?,?)',(r['id'],'stopped','Order stopped by admin',update.effective_user.id,now()))
+    if not r: return await update.message.reply_text('No pending order found for this UID.')
+    try:
+        await context.bot.send_message(r['user_id'],f'⚠️ Your PHANTOM AUTOLIKE order for UID {context.args[0]} was manually stopped by an admin. This does not control any external likes service.')
+        notify_result='Buyer notified.'
+    except Exception as e:
+        log.warning('Stop notice failed: %s',e)
+        notify_result=f'Buyer notification failed: {e}'
+    await update.message.reply_text(
+        f'✅ Active order marked stopped. This does not stop an external likes service. {notify_result}')
+
+
+@admin_only
+async def order_status(update, context):
+    if len(context.args)!=1 or not context.args[0].isdigit():
+        return await update.message.reply_text('Usage: /orderstatus FF_UID')
+    with db() as c:
+        order=c.execute('SELECT * FROM autolike_orders WHERE ff_uid=? ORDER BY id DESC LIMIT 1',(context.args[0],)).fetchone()
+    if not order: return await update.message.reply_text('No order found for this UID.')
+    await update.message.reply_text(
+        f"Order {order['id']} | UID {order['ff_uid']}\n"
+        f"Status: {order['status']}\n"
+        f"Admin-reported progress: {order['manual_likes']}/{order['target_likes']}\n"
+        'The bot does not independently verify or deliver likes.')
+
+
+async def send_my_orders(message, user_id):
+    with db() as c:
+        rows=c.execute('SELECT ff_uid,player_name,target_likes,manual_likes,status,created_at FROM autolike_orders WHERE user_id=? ORDER BY id DESC LIMIT 10',(user_id,)).fetchall()
+    if not rows:
+        return await message.reply_text('No orders are linked to your Telegram account yet.')
+    lines=['📋 YOUR RECENT ORDERS']
+    lines.extend(
+        f"UID {row['ff_uid']} | {row['status']} | admin-reported {row['manual_likes']}/{row['target_likes']}"
+        for row in rows)
+    lines.append('Progress is manually reported; the bot does not deliver or verify likes.')
+    await message.reply_text('\n'.join(lines))
+
+
+async def my_orders(update, context):
+    await send_my_orders(update.effective_message,update.effective_user.id)
+
+@admin_only
+async def add_emoji_pack(update,context):
+    if len(context.args)!=1: return await update.message.reply_text('Usage: /addemojipack https://t.me/addemoji/PackShortName')
+    link=context.args[0].strip()
+    match=re.fullmatch(r'(?:https?://)?t\.me/addemoji/([A-Za-z0-9_]+)/?',link)
+    if not match: return await update.message.reply_text('Please provide a Telegram emoji-pack link like https://t.me/addemoji/PackName')
+    short=match.group(1)
+    try:
+        pack=await context.bot.get_sticker_set(short)
+        import json
+        mapping={}
+        for s in pack.stickers:
+            if getattr(s,'emoji',None) and getattr(s,'custom_emoji_id',None): mapping[s.emoji]=s.custom_emoji_id
+        if not mapping:
+            return await update.message.reply_text(
+                '❌ Telegram returned no usable emoji-to-custom-emoji IDs for this pack. '
+                'It was not saved; check that it is an accessible custom emoji pack.')
+        with db() as c: c.execute('INSERT INTO emoji_packs(pack_link,pack_name,emoji_map,added_at) VALUES(?,?,?,?) ON CONFLICT(pack_link) DO UPDATE SET pack_name=excluded.pack_name,emoji_map=excluded.emoji_map,added_at=excluded.added_at',(link,short,json.dumps(mapping,ensure_ascii=False),now()))
+        await update.message.reply_text(f'✅ Emoji pack saved. {len(mapping)} emoji mapping(s) found.')
+    except Exception as e: await update.message.reply_text(f'❌ Could not read this pack through Telegram Bot API: {e}\nCheck that this is a custom emoji pack link and that your bot API/library supports getStickerSet for it.')
+
+@admin_only
+async def list_emoji_packs(update,context):
+    with db() as c: rows=c.execute('SELECT pack_link FROM emoji_packs ORDER BY id DESC').fetchall()
+    await update.message.reply_text('Saved emoji packs:\n'+'\n'.join(r['pack_link'] for r in rows) if rows else 'No emoji packs saved.')
+
+@admin_only
+async def set_message(update,context):
+    context.user_data['awaiting_template']=True
+    await update.message.reply_text('Now send the complete message (normal emojis are okay). It will be saved as the reusable message template. You may attach a photo/video/document with a caption.')
+
+async def custom_emoji_entities(content, preserved_entities=()):
+    """Map pack-backed Unicode emoji to custom emoji entities without overlap."""
+    import json
+    with db() as c: rows=c.execute('SELECT emoji_map FROM emoji_packs ORDER BY id DESC').fetchall()
+    mapping={}
+    for row in rows:
+        pack_mapping=json.loads(row['emoji_map'] or '{}')
+        for emoji,emoji_id in pack_mapping.items():
+            if emoji and emoji_id:
+                mapping.setdefault(emoji,emoji_id)
+    keys=sorted(mapping,key=len,reverse=True)
+    protected=[
+        (entity.offset, entity.offset + entity.length,
+         entity.type in (MessageEntity.CODE, MessageEntity.PRE, MessageEntity.CUSTOM_EMOJI))
+        for entity in preserved_entities
+    ]
+    def grapheme_extension(character):
+        codepoint=ord(character)
+        return (
+            character == '\u200d'
+            or unicodedata.category(character).startswith('M')
+            or 0xFE00 <= codepoint <= 0xFE0F
+            or 0xE0100 <= codepoint <= 0xE01EF
+            or 0x1F3FB <= codepoint <= 0x1F3FF
+        )
+
+    def at_grapheme_boundaries(start, end):
+        return (
+            (start == 0 or not grapheme_extension(content[start-1]))
+            and (end == len(content) or not grapheme_extension(content[end]))
+        )
+
+    out=[]; entities=[]; i=0; utf16=0
+    while i<len(content):
+        found=next((k for k in keys if content.startswith(k,i)),None)
+        found_length=len(found.encode('utf-16-le'))//2 if found else 0
+        boundary_ok=found and at_grapheme_boundaries(i,i+len(found))
+        conflicts=found and any(
+            utf16 < end and utf16 + found_length > start
+            and (utf16 < start or utf16 + found_length > end or blocks_nested)
+            for start,end,blocks_nested in protected)
+        if found and boundary_ok and not conflicts:
+            out.append(found); entities.append(MessageEntity(type=MessageEntity.CUSTOM_EMOJI,offset=utf16,length=len(found.encode('utf-16-le'))//2,custom_emoji_id=mapping[found]))
+            utf16 += len(found.encode('utf-16-le'))//2; i+=len(found)
+        else:
+            ch=content[i]; out.append(ch); utf16+=len(ch.encode('utf-16-le'))//2; i+=1
+    return ''.join(out),entities
+
+
+def restore_template_entities(raw_entities):
+    import json
+    entities=[]
+    for data in json.loads(raw_entities or '[]'):
+        entity_type=data.get('type')
+        if not entity_type:
+            continue
+        kwargs={
+            'type':entity_type,
+            'offset':data['offset'],
+            'length':data['length'],
+        }
+        for key in ('url','language','custom_emoji_id'):
+            if data.get(key) is not None:
+                kwargs[key]=data[key]
+        if entity_type == MessageEntity.TEXT_MENTION:
+            if not data.get('user'):
+                continue
+            kwargs['user']=User.de_json(data['user'],None)
+        entities.append(MessageEntity(**kwargs))
+    return entities
+
+@admin_only
+async def send_uid(update,context):
+    if len(context.args)!=1: return await update.message.reply_text('Usage: /senduid FF_UID')
+    uid=context.args[0]
+    if not uid.isdigit():
+        return await update.message.reply_text('FF_UID must be numeric.')
+    r=registered_user(uid)
+    if not r: return await update.message.reply_text('❌ This FF UID is not registered to a Telegram user.')
+    with db() as c: t=c.execute('SELECT * FROM message_templates WHERE id=1').fetchone()
+    if not t: return await update.message.reply_text('No saved message. Use /setmessage first.')
+    try:
+        original=restore_template_entities(t['entities'])
+        content,custom=await custom_emoji_entities(t['content'] or '',original)
+        entities=sorted(original+custom,key=lambda entity: (entity.offset,-entity.length))[:1000]
+        await send_content(
+            context.bot,r['user_id'],content,t['media_type'],t['media_id'],entities)
+    except Exception as e:
+        log.exception('UID template delivery failed for UID %s',uid)
+        return await update.message.reply_text(
+            f"❌ Could not send the saved template to UID {uid}'s owner "
+            f"({r['user_id']}): {str(e)[:350]}")
+    await update.message.reply_text(f"✅ Prepared message sent to UID {r['ff_uid']} owner ({r['user_id']}).")
+
+
+@admin_only
+async def forward_uid(update,context):
+    if len(context.args)!=1: return await update.message.reply_text('Usage: /forwarduid FF_UID')
+    uid=context.args[0]
+    if not uid.isdigit():
+        return await update.message.reply_text('FF_UID must be numeric.')
+    r=registered_user(uid)
+    if not r: return await update.message.reply_text('❌ This FF UID is not registered to a Telegram user.')
+    cid=channel_id()
+    if not cid:
+        return await update.message.reply_text(
+            '❌ No channel ID is configured. Configure a public channel link or CHANNEL_ID plus invite link first.')
+    with db() as c: t=c.execute('SELECT * FROM message_templates WHERE id=1').fetchone()
+    if not t: return await update.message.reply_text('No saved message. Use /setmessage first.')
+    try:
+        original=restore_template_entities(t['entities'])
+        content,custom=await custom_emoji_entities(t['content'] or '',original)
+        entities=sorted(original+custom,key=lambda entity: (entity.offset,-entity.length))[:1000]
+        sent=await send_content(
+            context.bot,r['user_id'],content,t['media_type'],t['media_id'],entities)
+    except Exception as e:
+        log.exception('UID template delivery failed for forwarding, UID %s',uid)
+        return await update.message.reply_text(
+            f"❌ Could not send the saved template to UID {uid}'s owner "
+            f"({r['user_id']}): {str(e)[:350]}")
+    try:
+        await context.bot.forward_message(
+            chat_id=cid,from_chat_id=sent.chat_id,message_id=sent.message_id)
+    except Exception as e:
+        log.exception('UID template sent, but channel forward failed for UID %s',uid)
+        return await update.message.reply_text(
+            f"⚠️ The direct message was sent to UID {uid}'s owner ({r['user_id']}), "
+            f"but forwarding it to the channel failed: {str(e)[:350]}")
+    await update.message.reply_text(
+        f"✅ The saved template was sent to UID {uid}'s owner and the exact Telegram message was forwarded to the channel.")
+
+
+@admin_only
+async def set_channel(update,context):
+    a=context.args
+    if len(a)==1:
+        link=a[0]
+        public=re.fullmatch(r'(?:https?://)?t\.me/([A-Za-z0-9_]{5,})/?',link)
+        invite=re.fullmatch(
+            r'(?:https?://)?t\.me/(?:\+[A-Za-z0-9_-]+|joinchat/[A-Za-z0-9_-]+)',
+            link)
+        if public:
+            try:
+                chat=await context.bot.get_chat('@'+public.group(1))
+                if chat.type!='channel':
+                    return await update.message.reply_text('That link does not resolve to a Telegram channel.')
+                member=await context.bot.get_chat_member(chat.id,context.bot.id)
+                if not bot_can_post(member):
+                    return await update.message.reply_text(
+                        'The channel was found, but the bot is not an administrator with posting permission.')
+                set_setting('channel_id',chat.id); set_setting('channel_link',link if link.startswith('http') else 'https://t.me/'+public.group(1))
+                return await update.message.reply_text(
+                    f'✅ Channel saved: {chat.title}\nThe bot has posting permission and the join link is saved.')
+            except Exception as e:
+                return await update.message.reply_text(
+                    f'Could not resolve or verify this public channel. Add the bot as a channel administrator and try again. Details: {str(e)[:350]}')
+        if not invite:
+            return await update.message.reply_text(
+                'Use a public link such as https://t.me/MyChannel or a private invite link such as https://t.me/+InviteCode.')
+        if channel_id():
+            try:
+                chat=await context.bot.get_chat(channel_id())
+                member=await context.bot.get_chat_member(chat.id,context.bot.id)
+                if not bot_can_post(member):
+                    return await update.message.reply_text(
+                        'The saved channel ID is reachable, but the bot lacks administrator posting permission. Use /setchannel CHANNEL_ID INVITE_LINK after fixing permissions.')
+                set_setting('channel_link',link)
+                return await update.message.reply_text(
+                    '✅ Private join link saved. The existing channel ID and bot posting permission were verified.')
+            except Exception as e:
+                return await update.message.reply_text(
+                    f'Could not verify the saved channel ID. Provide it with the invite link using /setchannel CHANNEL_ID INVITE_LINK. Details: {str(e)[:350]}')
+        set_setting('channel_link',link)
+        return await update.message.reply_text(
+            '✅ Join link saved. Telegram cannot derive a private channel ID from an invite link; use /setchannel CHANNEL_ID INVITE_LINK to enable posting and membership checks.')
+    if len(a)==2:
+        cid,link=a
+        if not re.fullmatch(
+                r'(?:https?://)?t\.me/(?:[A-Za-z0-9_]{5,}/?|\+[A-Za-z0-9_-]+|joinchat/[A-Za-z0-9_-]+)',
+                link):
+            return await update.message.reply_text('Provide a valid public channel link or private Telegram invite link.')
+        try:
+            chat=await context.bot.get_chat(cid)
+            if chat.type!='channel':
+                return await update.message.reply_text('The configured chat is not a Telegram channel.')
+            member=await context.bot.get_chat_member(chat.id,context.bot.id)
+            if not bot_can_post(member):
+                return await update.message.reply_text(
+                    'Make the bot a channel administrator with permission to post messages, then try again.')
+            set_setting('channel_id',chat.id); set_setting('channel_link',link)
+            return await update.message.reply_text(
+                f'✅ Channel configured: {chat.title}\nThe bot has posting permission and the join link is saved.')
+        except Exception as e:
+            return await update.message.reply_text(f'❌ Could not configure channel: {str(e)[:350]}')
+    await update.message.reply_text('Usage:\n/setchannel https://t.me/PublicChannel\nOR\n/setchannel -1001234567890 https://t.me/+InviteLink')
+
+
+def bot_can_post(member):
+    if member.status=='creator':
+        return True
+    return member.status=='administrator' and getattr(member,'can_post_messages',False) is not False
+
+
+@admin_only
+async def channel_info(update,context):
+    cid=channel_id()
+    link=channel_link()
+    if not cid:
+        return await update.message.reply_text(
+            f"Channel ID: Not set\nJoin link: {link or 'Not set'}")
+    try:
+        chat=await context.bot.get_chat(cid)
+        member=await context.bot.get_chat_member(chat.id,context.bot.id)
+        status='administrator' if bot_can_post(member) else member.status
+        await update.message.reply_text(
+            f'Channel: {chat.title}\nChannel ID: {chat.id}\n'
+            f'Join link: {link or "Not set"}\nBot status: {status}\n'
+            f'Can post: {"yes" if bot_can_post(member) else "no"}')
+    except Exception as e:
+        await update.message.reply_text(
+            f'Channel ID: {cid}\nJoin link: {link or "Not set"}\n'
+            f'Could not verify channel access: {str(e)[:350]}')
+
+@admin_only
+async def test_channel(update,context):
+    cid=channel_id()
+    if not cid: return await update.message.reply_text('No channel ID configured. For private channels use /setchannel CHANNEL_ID JOIN_LINK.')
+    try:
+        chat=await context.bot.get_chat(cid)
+        member=await context.bot.get_chat_member(chat.id,context.bot.id)
+        if not bot_can_post(member):
+            return await update.message.reply_text(
+                '❌ The bot is not an administrator with channel posting permission.')
+        await context.bot.send_message(cid,'✅ PHANTOM AUTOLIKE channel connection test.')
+        await update.message.reply_text(f'✅ Posting works in {chat.title}.')
+    except Exception as e: await update.message.reply_text(f'❌ Channel test failed: {e}')
+
+async def send_content(bot,target,content,media_type='text',media_id=None,entities=None):
+    if media_type=='photo': return await bot.send_photo(target,media_id,caption=content,caption_entities=entities or [])
+    if media_type=='video': return await bot.send_video(target,media_id,caption=content,caption_entities=entities or [])
+    if media_type=='document': return await bot.send_document(target,media_id,caption=content,caption_entities=entities or [])
+    return await bot.send_message(target,content,entities=entities or [])
+
+
+async def deliver_to_target(bot,target,content):
+    content,entities=await custom_emoji_entities(content)
+    ok=0
+    failed=0
+    if target in ('channel','both'):
+        cid=channel_id()
+        if not cid:
+            failed+=1
+            log.error('Channel delivery requested without a configured channel ID')
+        else:
+            try:
+                await bot.send_message(cid,content,entities=entities[:1000])
+                ok+=1
+            except Exception:
+                failed+=1
+                log.exception('Message delivery failed for configured channel')
+    if target in ('subscribers','both','all','users'):
+        with db() as c:
+            if target in ('all','users'):
+                ids=[row['user_id'] for row in c.execute(
+                    'SELECT user_id FROM users WHERE is_blocked=0').fetchall()]
+            else:
+                ids=[row['user_id'] for row in c.execute(
+                    'SELECT user_id FROM subscribers').fetchall()]
+        for user_id in ids:
+            try:
+                await bot.send_message(user_id,content,entities=entities[:1000])
+                ok+=1
+            except Exception:
+                failed+=1
+                log.exception('Message delivery failed for subscriber %s',user_id)
+    return ok,failed
+
+
+async def deliver_message_to_target(bot,target,from_chat_id,message_id):
+    ok=0
+    failed=0
+    if target in ('channel','both'):
+        cid=channel_id()
+        if not cid:
+            failed+=1
+            log.error('Channel copy requested without a configured channel ID')
+        else:
+            try:
+                await bot.copy_message(
+                    chat_id=cid,from_chat_id=from_chat_id,message_id=message_id)
+                ok+=1
+            except Exception:
+                failed+=1
+                log.exception('Message copy failed for configured channel')
+    if target in ('subscribers','both','all'):
+        with db() as c:
+            if target=='all':
+                ids=[row['user_id'] for row in c.execute(
+                    'SELECT user_id FROM users WHERE is_blocked=0').fetchall()]
+            else:
+                ids=[row['user_id'] for row in c.execute(
+                    'SELECT user_id FROM subscribers').fetchall()]
+        for user_id in ids:
+            try:
+                await bot.copy_message(
+                    chat_id=user_id,from_chat_id=from_chat_id,message_id=message_id)
+                ok+=1
+            except Exception:
+                failed+=1
+                log.exception('Message copy failed for broadcast recipient %s',user_id)
+    return ok,failed
+
+
+@admin_only
+async def schedule_message(update,context):
+    args=context.args
+    if len(args)<3 or args[0] not in ('subscribers','channel','both'):
+        return await update.message.reply_text(
+            'Usage: /schedule subscribers|channel|both YYYY-MM-DDTHH:MM MESSAGE')
+    try:
+        send_at=datetime.datetime.fromisoformat(args[1])
+        if send_at.tzinfo is None:
+            send_at=send_at.replace(tzinfo=datetime.datetime.now().astimezone().tzinfo)
+        send_at=send_at.astimezone(datetime.timezone.utc)
+    except ValueError:
+        return await update.message.reply_text('Use a valid date/time such as 2026-12-31T18:30.')
+    if send_at <= datetime.datetime.now(datetime.timezone.utc):
+        return await update.message.reply_text('Scheduled time must be in the future.')
+    if args[0] in ('channel','both') and not channel_id():
+        return await update.message.reply_text('Configure a channel before scheduling a channel message.')
+    content=' '.join(args[2:])
+    with db() as c:
+        cur=c.execute(
+            'INSERT INTO scheduled_messages(target,content,send_at,created_by,created_at) VALUES(?,?,?,?,?)',
+            (args[0],content,send_at.isoformat(timespec='seconds'),update.effective_user.id,now()))
+    await update.message.reply_text(
+        f'⏰ Scheduled message #{cur.lastrowid} for {send_at.astimezone().isoformat(timespec="minutes")}.')
+
+
+@admin_only
+async def list_scheduled(update,context):
+    with db() as c:
+        rows=c.execute(
+            "SELECT id,target,send_at,status,error FROM scheduled_messages WHERE status IN ('pending','sending','failed') ORDER BY send_at DESC LIMIT 20"
+        ).fetchall()
+    if not rows:
+        return await update.message.reply_text('No pending scheduled messages.')
+    lines=['🗓️ SCHEDULED MESSAGES']
+    lines.extend(
+        f"#{row['id']} | {row['target']} | {row['send_at']} UTC | {row['status']}"
+        + (f" | {row['error']}" if row['error'] else '')
+        for row in rows)
+    await update.message.reply_text('\n'.join(lines))
+
+
+@admin_only
+async def cancel_scheduled(update,context):
+    if len(context.args)!=1 or not context.args[0].isdigit():
+        return await update.message.reply_text('Usage: /cancelschedule MESSAGE_ID')
+    with db() as c:
+        cur=c.execute(
+            "UPDATE scheduled_messages SET status='cancelled' WHERE id=? AND status='pending'",
+            (int(context.args[0]),))
+    await update.message.reply_text('✅ Scheduled message cancelled.' if cur.rowcount else 'Pending scheduled message not found.')
+
+
+async def scheduled_message_loop(application):
+    while True:
+        due_at=datetime.datetime.now(datetime.timezone.utc).isoformat(timespec='seconds')
+        with db() as c:
+            rows=c.execute(
+                "SELECT id,target,content FROM scheduled_messages WHERE status='pending' AND send_at<=? ORDER BY send_at",
+                (due_at,)).fetchall()
+        for row in rows:
+            with db() as c:
+                claimed=c.execute(
+                    "UPDATE scheduled_messages SET status='sending' WHERE id=? AND status='pending'",
+                    (row['id'],))
+            if not claimed.rowcount:
+                continue
+            try:
+                ok,failed=await deliver_to_target(application.bot,row['target'],row['content'])
+                if failed:
+                    status='failed'; error=f'{failed} recipient(s) could not be reached; {ok} delivered.'
+                else:
+                    status='sent'; error=None
+                with db() as c:
+                    c.execute(
+                        'UPDATE scheduled_messages SET status=?,sent_at=?,error=? WHERE id=?',
+                        (status,now() if status=='sent' else None,error,row['id']))
+                if status=='sent':
+                    with db() as c:
+                        c.execute(
+                            'INSERT INTO broadcast_history(broadcast_type,content,success_count,failed_count,sent_at) VALUES(?,?,?,?,?)',
+                            (row['target'],row['content'][:200],ok,failed,now()))
+                else:
+                    log.error('Scheduled message %s completed with errors: %s',row['id'],error)
+            except Exception as e:
+                with db() as c:
+                    c.execute(
+                        "UPDATE scheduled_messages SET status='failed',error=? WHERE id=?",
+                        (str(e)[:500],row['id']))
+                log.exception('Scheduled message %s failed',row['id'])
+        await asyncio.sleep(10)
+
+
+async def post_init(application):
+    application.bot_data['scheduled_message_task']=asyncio.create_task(
+        scheduled_message_loop(application))
+
+
+async def post_stop(application):
+    task=application.bot_data.pop('scheduled_message_task',None)
+    if task:
+        task.cancel()
+        try:
+            await task
+        except asyncio.CancelledError:
+            pass
+
+
+@admin_only
+async def broadcast(update,context):
+    a=context.args
+    target=None
+    content_args=[]
+    if len(a)>=2:
+        target=normalize_broadcast_target(' '.join(a[:2]))
+    if target:
+        content_args=a[2:]
+    elif a:
+        target=normalize_broadcast_target(a[0])
+        content_args=a[1:]
+    if target is None:
+        context.user_data['awaiting_broadcast_target']=True
+        return await update.message.reply_text(
+            'Choose who should receive the next message:',
+            reply_markup=broadcast_target_keyboard())
+    if not content_args:
+        context.user_data['broadcast_target']=target
+        context.user_data['awaiting_broadcast_message']=True
+        return await update.message.reply_text(
+            f'Now send any text, photo, video, document, sticker, or other Telegram message to broadcast to {target}.',
+            reply_markup=admin_cancel_keyboard())
+    content=' '.join(content_args)
+    try: ok,bad=await deliver_to_target(context.bot,target,content)
+    except Exception as e: return await update.message.reply_text(f'❌ Broadcast could not be sent: {e}')
+    with db() as c: c.execute('INSERT INTO broadcast_history(broadcast_type,content,success_count,failed_count,sent_at) VALUES(?,?,?,?,?)',(target,content[:200],ok,bad,now()))
+    await update.message.reply_text(f'📢 Broadcast finished.\nSuccess: {ok}\nFailed: {bad}')
+
+@admin_only
+async def send_user(update,context):
+    if len(context.args)<2: return await update.message.reply_text('Usage: /send USER_TG_ID MESSAGE')
+    try: await context.bot.send_message(int(context.args[0]),' '.join(context.args[1:])); await update.message.reply_text('✅ Sent.')
+    except Exception as e: await update.message.reply_text(f'❌ {e}')
+
+@admin_only
+async def stats(update,context):
+    with db() as c:
+        vals=[
+            c.execute('SELECT COUNT(*) FROM users').fetchone()[0],
+            c.execute('SELECT COUNT(*) FROM subscribers').fetchone()[0],
+            c.execute("SELECT COUNT(*) FROM tickets WHERE status='open'").fetchone()[0],
+            c.execute('SELECT COUNT(*) FROM broadcast_history').fetchone()[0],
+            c.execute('SELECT COUNT(*) FROM ff_accounts').fetchone()[0],
+            c.execute('SELECT COUNT(*) FROM autolike_orders').fetchone()[0],
+            c.execute("SELECT COUNT(*) FROM autolike_orders WHERE status IN ('pending','in_progress')").fetchone()[0],
+            c.execute("SELECT COUNT(*) FROM scheduled_messages WHERE status='pending'").fetchone()[0],
+        ]
+    await update.message.reply_text(
+        f'📊 PHANTOM STATS\nUsers: {vals[0]}\nSubscribers: {vals[1]}\nOpen tickets: {vals[2]}\n'
+        f'Broadcasts: {vals[3]}\nRegistered FF UIDs: {vals[4]}\nOrders: {vals[5]} ({vals[6]} active)\n'
+        f'Scheduled messages: {vals[7]}')
+
+@admin_only
+async def users(update,context):
+    with db() as c: rows=c.execute('SELECT user_id,username,full_name FROM users ORDER BY last_active DESC LIMIT 30').fetchall()
+    await update.message.reply_text('👥 Recent users\n'+'\n'.join(f"{r['user_id']} | @{r['username'] or '-'} | {r['full_name']}" for r in rows))
+
+@admin_only
+async def tickets(update,context):
+    with db() as c: rows=c.execute('SELECT ticket_id,user_id,status,subject FROM tickets ORDER BY created_at DESC LIMIT 20').fetchall()
+    await update.message.reply_text('🎫 Recent tickets\n'+'\n'.join(f"{r['ticket_id']} | {r['user_id']} | {r['status']} | {r['subject']}" for r in rows))
+
+@admin_only
+async def history(update,context):
+    with db() as c: rows=c.execute('SELECT * FROM broadcast_history ORDER BY id DESC LIMIT 10').fetchall()
+    await update.message.reply_text('📜 *Broadcast history*\n'+'\n'.join(f"{r['sent_at']} | {r['broadcast_type']} | ✓{r['success_count']} ✗{r['failed_count']}" for r in rows),parse_mode=ParseMode.MARKDOWN)
+
+@admin_only
+async def backup(update,context):
+    if not Path(DB_NAME).exists(): return await update.message.reply_text('Database not found yet.')
+    dest='phantom_backup_'+datetime.datetime.now().strftime('%Y%m%d_%H%M%S')+'.db'
+    source=sqlite3.connect(DB_NAME)
+    target=sqlite3.connect(dest)
+    try:
+        source.backup(target)
+        target.close()
+        source.close()
+        with open(dest,'rb') as f:
+            await update.message.reply_document(
+                f,filename=dest,caption='💾 PHANTOM database backup')
+    except Exception as e:
+        log.exception('Database backup failed')
+        await update.message.reply_text(f'❌ Database backup failed: {str(e)[:350]}')
+    finally:
+        source.close()
+        target.close()
+        if os.path.exists(dest):
+            os.remove(dest)
+
+@admin_only
+async def forward_channel(update,context):
+    if not is_admin(update.effective_user.id): return
+    if not update.message.reply_to_message:
+        return await update.message.reply_text('Reply to the source message with /forward to forward it to the configured channel.')
+    if not channel_id(): return await update.message.reply_text('Configure a channel first with /setchannel.')
+    try:
+        await context.bot.forward_message(chat_id=channel_id(),from_chat_id=update.message.reply_to_message.chat_id,message_id=update.message.reply_to_message.message_id)
+        await update.message.reply_text('✅ Forwarded to channel with Telegram attribution.')
+    except Exception as e: await update.message.reply_text(f'❌ Forward failed: {e}')
+
+
+ADMIN_COMMAND_HANDLERS = {
+    'admin': admin_dashboard, 'adminhelp': admin_help,
+    'registeruid': register_uid, 'unregisteruid': unregister_uid, 'uidinfo': uid_info,
+    'addadmin': add_admin, 'removeadmin': remove_admin, 'listadmins': list_admins,
+    'setautolike': set_autolike, 'updatelikes': update_likes,
+    'completeautolike': complete_autolike, 'stopautolike': stop_autolike,
+    'orderstatus': order_status,
+    'addemojipack': add_emoji_pack, 'listemojipacks': list_emoji_packs,
+    'setmessage': set_message, 'senduid': send_uid, 'forwarduid': forward_uid,
+    'setchannel': set_channel, 'channelinfo': channel_info, 'testchannel': test_channel,
+    'broadcast': broadcast, 'send': send_user, 'stats': stats, 'users': users,
+    'tickets': tickets, 'history': history, 'backup': backup, 'forward': forward_channel,
+    'schedule': schedule_message, 'scheduled': list_scheduled, 'cancelschedule': cancel_scheduled,
+}
+
+
+def main():
+    if not BOT_TOKEN or ADMIN_ID <= 0:
+        raise SystemExit('Set BOT_TOKEN and the original owner ADMIN_ID in .env before starting.')
+    init_db()
+    if not all_admin_ids(): raise SystemExit('Set at least one admin ID in .env or the bot database.')
+    app=Application.builder().token(BOT_TOKEN).post_init(post_init).post_stop(post_stop).build()
+    for cmd,fn in {'start':start,'help':help_user,'subscribe':subscribe,'unsubscribe':unsubscribe,'myid':myid,'myorders':my_orders,**ADMIN_COMMAND_HANDLERS}.items():
+        app.add_handler(CommandHandler(cmd,fn))
+    app.add_handler(CallbackQueryHandler(
+        admin_panel_callbacks,pattern=r'^admin:'))
+    app.add_handler(CallbackQueryHandler(callbacks))
+    app.add_handler(MessageHandler((filters.TEXT|filters.PHOTO|filters.VIDEO|filters.Document.ALL) & ~filters.COMMAND,handle_message))
+    app.add_handler(MessageHandler(
+        filters.ALL & ~filters.COMMAND,handle_any_admin_broadcast_message),group=1)
+    log.info('PHANTOM AUTOLIKE bot starting')
+    app.run_polling(allowed_updates=Update.ALL_TYPES)
+
+if __name__=='__main__': main()
