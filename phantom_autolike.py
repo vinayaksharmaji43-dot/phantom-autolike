@@ -25,14 +25,40 @@ from telegram.ext import (Application, CommandHandler, CallbackQueryHandler,
 
 load_dotenv()
 BOT_TOKEN = os.getenv('BOT_TOKEN', '').strip()
-ADMIN_ID = int(os.getenv('ADMIN_ID', '0'))
-CONFIG_ADMIN_IDS = {
-    int(value.strip())
-    for value in os.getenv('ADMIN_IDS', '').split(',')
-    if value.strip()
-}
+raw_admin_id = os.getenv('ADMIN_ID', '0').strip().strip('"').strip("'")
+try:
+    ADMIN_ID = int(raw_admin_id) if raw_admin_id else 0
+except ValueError:
+    ADMIN_ID = 0
+
+raw_admin_ids = os.getenv('ADMIN_IDS', '').split(',')
+CONFIG_ADMIN_IDS = set()
+for value in raw_admin_ids:
+    clean = value.strip().strip('"').strip("'")
+    if clean.isdigit():
+        CONFIG_ADMIN_IDS.add(int(clean))
+
 DB_ADMIN_IDS = set()
-DB_NAME = os.getenv('DB_NAME', 'phantom_bot.db')
+
+
+def resolve_database_path():
+    db_env = os.getenv('DB_NAME', '').strip()
+    if db_env:
+        return db_env
+    if os.path.exists('phantom_bot.db'):
+        return 'phantom_bot.db'
+    for candidate in [
+        os.getenv('RAILWAY_VOLUME_MOUNT_PATH', '').strip(),
+        os.getenv('PERSISTENT_DATA_DIR', '').strip(),
+        os.getenv('DATA_DIR', '').strip(),
+        '/data',
+    ]:
+        if candidate and os.path.isdir(candidate):
+            return os.path.join(candidate, 'phantom_bot.db')
+    return 'phantom_bot.db'
+
+
+DB_NAME = resolve_database_path()
 MAX_SQLITE_INT = 9223372036854775807
 DEFAULT_DURATION_PACKAGES = ((7, 5000), (15, 9000), (30, 15000), (60, 28000), (90, 40000))
 DEFAULT_SHOP_PACKAGES = (
@@ -201,18 +227,18 @@ def init_db():
                 (destination,))
         if DEFAULT_CHANNEL_ID: c.execute("INSERT OR IGNORE INTO settings VALUES('channel_id', ?)", (DEFAULT_CHANNEL_ID,))
         if DEFAULT_CHANNEL_LINK: c.execute("INSERT OR IGNORE INTO settings VALUES('channel_link', ?)", (DEFAULT_CHANNEL_LINK,))
-        migration_done = c.execute(
-            "SELECT value FROM settings WHERE key='admin_ids_migrated'"
-        ).fetchone()
-        if not migration_done:
-            for user_id in CONFIG_ADMIN_IDS - ({ADMIN_ID} if ADMIN_ID else set()):
-                c.execute(
-                    'INSERT OR IGNORE INTO admin_users(user_id,added_by,added_at) VALUES(?,?,?)',
-                    (user_id, ADMIN_ID, now()))
-            c.execute("INSERT INTO settings(key,value) VALUES('admin_ids_migrated','1')")
+        # Always sync all configured admins from .env / environment into admin_users table
+        all_config_admins = set(CONFIG_ADMIN_IDS)
+        if ADMIN_ID:
+            all_config_admins.add(ADMIN_ID)
+        for user_id in all_config_admins:
+            c.execute(
+                'INSERT OR IGNORE INTO admin_users(user_id,added_by,added_at) VALUES(?,?,?)',
+                (user_id, ADMIN_ID or user_id, now()))
         c.execute("UPDATE scheduled_messages SET status='failed', error='Bot restarted before send completed' WHERE status='sending'")
         DB_ADMIN_IDS.clear()
         DB_ADMIN_IDS.update(row['user_id'] for row in c.execute('SELECT user_id FROM admin_users'))
+        DB_ADMIN_IDS.update(all_config_admins)
 
 
 def setting(key, default=''):
@@ -275,7 +301,16 @@ def has_admin_workflow(context):
 
 
 def all_admin_ids():
-    return DB_ADMIN_IDS | ({ADMIN_ID} if ADMIN_ID else set())
+    ids = set(DB_ADMIN_IDS)
+    ids.update(CONFIG_ADMIN_IDS)
+    if ADMIN_ID:
+        ids.add(ADMIN_ID)
+    try:
+        with db() as c:
+            ids.update(row['user_id'] for row in c.execute('SELECT user_id FROM admin_users'))
+    except Exception:
+        pass
+    return ids
 
 
 def add_admin_user(user_id, added_by):
@@ -285,11 +320,33 @@ def add_admin_user(user_id, added_by):
 
 
 def is_admin(user_id):
-    return user_id == ADMIN_ID or user_id in DB_ADMIN_IDS
+    if not user_id:
+        return False
+    try:
+        uid = int(user_id)
+    except (ValueError, TypeError):
+        return False
+    if uid == ADMIN_ID or uid in CONFIG_ADMIN_IDS or uid in DB_ADMIN_IDS:
+        return True
+    try:
+        with db() as c:
+            row = c.execute('SELECT 1 FROM admin_users WHERE user_id=?', (uid,)).fetchone()
+            if row:
+                DB_ADMIN_IDS.add(uid)
+                return True
+    except Exception:
+        pass
+    return False
 
 
 def is_owner(user_id):
-    return user_id == ADMIN_ID
+    if not user_id:
+        return False
+    try:
+        uid = int(user_id)
+    except (ValueError, TypeError):
+        return False
+    return uid == ADMIN_ID or uid in CONFIG_ADMIN_IDS
 
 
 class AdminContextProxy:
@@ -2130,6 +2187,7 @@ def admin_help_text():
         'tickets': '— List support tickets.',
         'history': '— Show broadcast history.',
         'backup': '— Create and download a SQLite backup.',
+        'restoredb': '— Reply to a .db backup file with /restoredb to restore all data.',
         'forward': '— Reply to a source message to forward it to the channel.',
     }
     return '👑 ADMIN COMMANDS\n' + '\n'.join(
@@ -5064,6 +5122,35 @@ async def backup(update,context):
         if os.path.exists(dest):
             os.remove(dest)
 
+
+@owner_only
+async def restore_database(update,context):
+    message=update.effective_message
+    reply=getattr(message,'reply_to_message',None)
+    doc=getattr(reply,'document',None) if reply else None
+    if not doc or not str(doc.file_name or '').lower().endswith(('.db','.sqlite')):
+        return await message.reply_text('Reply to a SQLite backup file (.db) with /restoredb to restore the database.')
+    try:
+        tg_file=await doc.get_file()
+        backup_bytes=await tg_file.download_as_bytearray()
+        import tempfile, shutil
+        with tempfile.NamedTemporaryFile(delete=False,suffix='.db') as tmp:
+            tmp.write(backup_bytes)
+            tmp_path=tmp.name
+        test_con=sqlite3.connect(tmp_path)
+        tables=test_con.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()
+        test_con.close()
+        if not tables:
+            os.remove(tmp_path)
+            return await message.reply_text('❌ The uploaded file is not a valid SQLite database.')
+        shutil.copyfile(tmp_path,DB_NAME)
+        os.remove(tmp_path)
+        init_db()
+        await message.reply_text('✅ Database restored successfully! All tables, orders, settings, and admins reloaded.')
+    except Exception as e:
+        log.exception('Database restore failed')
+        await message.reply_text(f'❌ Database restore failed: {str(e)[:350]}')
+
 @admin_only
 async def forward_channel(update,context):
     if not is_admin(update.effective_user.id): return
@@ -5102,7 +5189,7 @@ ADMIN_COMMAND_HANDLERS = {
     'automaticuidupdate': automatic_uid_update,
     'setchannel': set_channel, 'channelinfo': channel_info, 'testchannel': test_channel,
     'broadcast': broadcast, 'send': send_user, 'stats': stats, 'users': users,
-    'tickets': tickets, 'history': history, 'backup': backup, 'forward': forward_channel,
+    'tickets': tickets, 'history': history, 'backup': backup, 'restoredb': restore_database, 'restore': restore_database, 'forward': forward_channel,
     'schedule': schedule_message, 'scheduled': list_scheduled, 'cancelschedule': cancel_scheduled,
 }
 
