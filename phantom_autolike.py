@@ -2,7 +2,7 @@
 Admin-managed FF UID routing, premium emoji message templates, channel publishing,
 support tickets, subscriptions, broadcasts, history and database backup.
 """
-import os, re, sqlite3, logging, datetime, uuid, asyncio, unicodedata, html, io
+import os, re, sqlite3, logging, datetime, uuid, asyncio, unicodedata, html, io, zipfile
 from functools import wraps
 from contextlib import contextmanager
 from pathlib import Path
@@ -380,13 +380,12 @@ class AdminPanelMessageProxy:
         return await edit_admin_panel(self._context,text,**kwargs)
 
     async def reply_document(self, document, filename=None, caption=None, **kwargs):
-        await self._context.bot.send_document(
+        return await self._context.bot.send_document(
             chat_id=self._context.user_data['admin_panel_chat_id'],
             document=document,
             filename=filename,
             caption=caption,
             **kwargs)
-        return await self.reply_text('✅ Database backup file sent.')
 
 
 def admin_only(fn):
@@ -5100,27 +5099,122 @@ async def history(update,context):
     with db() as c: rows=c.execute('SELECT * FROM broadcast_history ORDER BY id DESC LIMIT 10').fetchall()
     await update.message.reply_text('📜 *Broadcast history*\n'+'\n'.join(f"{r['sent_at']} | {r['broadcast_type']} | ✓{r['success_count']} ✗{r['failed_count']}" for r in rows),parse_mode=ParseMode.MARKDOWN)
 
+def create_source_backup_zip(dest_zip_path, root_dir=None):
+    if root_dir is None:
+        root_dir = Path(__file__).resolve().parent
+    root_dir = Path(root_dir).resolve()
+
+    exclude_dirs = {
+        '.git', '__pycache__', '.pytest_cache', '.mypy_cache',
+        'venv', '.venv', 'env', '.idea', '.vscode'
+    }
+    exclude_exts = {
+        '.db', '.db-shm', '.db-wal', '.sqlite', '.sqlite3',
+        '.log', '.pyc', '.pyo', '.pyd',
+        '.zip', '.tar', '.gz', '.tgz', '.rar', '.7z',
+        '.key', '.pem', '.crt', '.pfx', '.p12', '.pkcs12'
+    }
+
+    with zipfile.ZipFile(dest_zip_path, 'w', compression=zipfile.ZIP_DEFLATED) as zf:
+        file_count = 0
+        for p in root_dir.rglob('*'):
+            if not p.is_file():
+                continue
+            rel = p.relative_to(root_dir)
+            parts = rel.parts
+            if any(part in exclude_dirs for part in parts):
+                continue
+            name_lower = rel.name.lower()
+            if name_lower.startswith('.env') and name_lower != '.env.example':
+                continue
+            if any(name_lower.endswith(ext) for ext in exclude_exts):
+                continue
+            if name_lower.startswith(('phantom_backup_', 'phantom_source_', 'source_backup_')):
+                continue
+            zf.write(p, arcname=str(rel))
+            file_count += 1
+        if file_count == 0:
+            raise RuntimeError("No source files found to backup.")
+    return file_count
+
+
 @admin_only
-async def backup(update,context):
-    if not Path(DB_NAME).exists(): return await update.message.reply_text('Database not found yet.')
-    dest='phantom_backup_'+datetime.datetime.now().strftime('%Y%m%d_%H%M%S')+'.db'
-    source=sqlite3.connect(DB_NAME)
-    target=sqlite3.connect(dest)
+async def backup(update, context):
+    if not Path(DB_NAME).exists():
+        return await update.message.reply_text('Database not found yet.')
+
+    timestamp = datetime.datetime.now().strftime('%Y%m%d_%H%M%S')
+    dest_db = f'phantom_backup_{timestamp}.db'
+    dest_zip = f'phantom_source_code_{timestamp}.zip'
+    temp_files = []
+
+    db_ok = False
+    zip_ok = False
+    source = None
+    target = None
+
     try:
-        source.backup(target)
-        target.close()
-        source.close()
-        with open(dest,'rb') as f:
-            await update.message.reply_document(
-                f,filename=dest,caption='💾 PHANTOM database backup')
-    except Exception as e:
-        log.exception('Database backup failed')
-        await update.message.reply_text(f'❌ Database backup failed: {str(e)[:350]}')
+        # 1. Database backup (.db)
+        try:
+            temp_files.append(dest_db)
+            source = sqlite3.connect(DB_NAME)
+            target = sqlite3.connect(dest_db)
+            source.backup(target)
+            target.close()
+            source.close()
+            target = None
+            source = None
+
+            with open(dest_db, 'rb') as f:
+                await update.message.reply_document(
+                    f,
+                    filename=dest_db,
+                    caption=f'💾 PHANTOM database backup (.db)\n📅 {timestamp}'
+                )
+            db_ok = True
+        except Exception as e:
+            log.exception('Database backup failed')
+            await update.message.reply_text(f'❌ Database backup failed: {str(e)[:350]}')
+
+        # 2. Complete source code backup (.zip)
+        try:
+            temp_files.append(dest_zip)
+            create_source_backup_zip(dest_zip)
+            with open(dest_zip, 'rb') as f:
+                await update.message.reply_document(
+                    f,
+                    filename=dest_zip,
+                    caption=f'📦 PHANTOM complete source code backup (.zip)\n📅 {timestamp}'
+                )
+            zip_ok = True
+        except Exception as e:
+            log.exception('Source code backup failed')
+            await update.message.reply_text(f'❌ Source code backup failed: {str(e)[:350]}')
+
+        # 3. Success message only after both are successfully generated and delivered
+        if db_ok and zip_ok:
+            await update.message.reply_text(
+                '✅ Complete backup delivered successfully!\n'
+                f'• 💾 Database: {dest_db}\n'
+                f'• 📦 Source code: {dest_zip}'
+            )
     finally:
-        source.close()
-        target.close()
-        if os.path.exists(dest):
-            os.remove(dest)
+        if source is not None:
+            try:
+                source.close()
+            except Exception:
+                pass
+        if target is not None:
+            try:
+                target.close()
+            except Exception:
+                pass
+        for temp_path in temp_files:
+            try:
+                if os.path.exists(temp_path):
+                    os.remove(temp_path)
+            except Exception:
+                pass
 
 
 @owner_only
