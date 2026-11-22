@@ -1783,13 +1783,24 @@ async def handle_message(update, context):
             await handle_managed_template_message(update,context)
             return
         if context.user_data.get('awaiting_like_success_report'):
-            if not parse_like_update_source(m.text or m.caption or ''):
-                await m.reply_text(
-                    '⚠️ I could not read that update. Send Player, UID, Region, '
-                    'Before Likes, After Likes, and Likes Given; your update is still awaited.')
+            parsed, missing, err_msg = parse_like_update_details(m.text or m.caption or '')
+            if not parsed:
+                if missing:
+                    missing_str = ', '.join(missing)
+                    field_word = 'field' if len(missing) == 1 else 'fields'
+                    await m.reply_text(
+                        f'⚠️ Missing required {field_word}: {missing_str}. Send Player, UID, Region, '
+                        'Before Likes, After Likes, and Likes Given; your update is still awaited.')
+                elif err_msg:
+                    await m.reply_text(
+                        f'⚠️ {err_msg}; your update is still awaited.')
+                else:
+                    await m.reply_text(
+                        '⚠️ I could not read that update. Send Player, UID, Region, '
+                        'Before Likes, After Likes, and Likes Given; your update is still awaited.')
                 return
             context.user_data.pop('awaiting_like_success_report',None)
-            await handle_like_success_report(update,context)
+            await handle_like_success_report(update,context,preparsed_source=parsed)
             return
         if await handle_admin_broadcast_input(update,context):
             return
@@ -3778,42 +3789,192 @@ async def automatic_uid_update(update,context):
         'admin panel to leave this workflow.')
 
 
-def parse_like_update_source(text):
-    if not re.search(
-            r'(?im)^\s*(?:\U0001f451\ufe0f?)?\s*PHANTOM AUTOLIKE SUCCESS\s*$',
-            text or ''):
-        return None
-    labels={
-        'player_name':'Player',
-        'ff_uid':'UID',
-        'region':'Region',
-        'before_likes':'Before Likes',
-        'after_likes':'After Likes',
-        'likes_given':'Likes Given',
+SMALL_CAPS_MAP = {
+    'ᴀ': 'a', 'ʙ': 'b', 'ᴄ': 'c', 'ᴅ': 'd', 'ᴇ': 'e', 'ꜰ': 'f', 'ɢ': 'g',
+    'ʜ': 'h', 'ɪ': 'i', 'ᴊ': 'j', 'ᴋ': 'k', 'ʟ': 'l', 'ᴍ': 'm', 'ɴ': 'n',
+    'ᴏ': 'o', 'ᴘ': 'p', 'ǫ': 'q', 'ʀ': 'r', 'ꜱ': 's', 'ᴛ': 't', 'ᴜ': 'u',
+    'ᴠ': 'v', 'ᴡ': 'w', 'x': 'x', 'ʏ': 'y', 'ᴢ': 'z',
+}
+
+
+class SignedInt(int):
+    def __new__(cls, val):
+        if isinstance(val, str):
+            clean = val.strip().replace(',', '')
+            return super().__new__(cls, int(clean))
+        return super().__new__(cls, val)
+
+    def __str__(self):
+        return f"+{int(self)}" if self >= 0 else str(int(self))
+
+    def __repr__(self):
+        return f"+{int(self)}" if self >= 0 else str(int(self))
+
+    def __eq__(self, other):
+        if isinstance(other, str):
+            return str(self) == other or str(int(self)) == other
+        return super().__eq__(other)
+
+    def __format__(self, spec):
+        return int(self).__format__(spec)
+
+
+class ParsedLikeUpdate(dict):
+    _ALIASES = {
+        'player': 'player_name',
+        'player_name': 'player_name',
+        'uid': 'ff_uid',
+        'ff_uid': 'ff_uid',
+        'region': 'region',
+        'server': 'region',
+        'before': 'before_likes',
+        'before_likes': 'before_likes',
+        'after': 'after_likes',
+        'after_likes': 'after_likes',
+        'gained': 'likes_given',
+        'likes_given': 'likes_given',
     }
-    found={}
-    for key,label in labels.items():
-        match=re.search(
-            rf'^\s*[^:\n]*\b{re.escape(label)}\s*:\s*(.*?)\s*$',
-            text or '',re.IGNORECASE|re.MULTILINE)
-        if not match:
-            return None
-        found[key]=match.group(1).strip()
-    if (not found['player_name'] or len(found['player_name'])>64
-            or not found['region'] or len(found['region'])>32
-            or not found['ff_uid'].isascii() or not found['ff_uid'].isdigit()
-            or not 6<=len(found['ff_uid'])<=20):
-        return None
-    for key in ('before_likes','after_likes','likes_given'):
-        raw=found[key].strip()
-        if (not raw.isascii()
-                or not re.fullmatch(r'\+?(?:\d+|\d{1,3}(?:,\d{3})+)',raw)):
-            return None
-        found[key]=int(raw.replace(',','').lstrip('+'))
-    if (found['before_likes']<0 or found['after_likes']<found['before_likes']
-            or found['likes_given']<=0):
-        return None
-    return found
+
+    def __getitem__(self, key):
+        c = self._normalize_key(key)
+        if super().__contains__(c):
+            return super().__getitem__(c)
+        return super().__getitem__(key)
+
+    def get(self, key, default=None):
+        c = self._normalize_key(key)
+        if super().__contains__(c):
+            return super().get(c, default)
+        return super().get(key, default)
+
+    def __contains__(self, key):
+        c = self._normalize_key(key)
+        return super().__contains__(c) or super().__contains__(key)
+
+    @staticmethod
+    def _normalize_key(key):
+        if not isinstance(key, str):
+            return key
+        k = key.lower().strip().replace(' ', '_').replace('-', '_')
+        return ParsedLikeUpdate._ALIASES.get(k, key)
+
+
+def normalize_like_update_text_for_labels(text):
+    t = unicodedata.normalize('NFKC', text)
+    return ''.join(SMALL_CAPS_MAP.get(c, c) for c in t)
+
+
+LIKE_UPDATE_FIELD_DEFINITIONS = [
+    ('player_name', 'Player', [r'player\s*name', r'players?', r'name']),
+    ('ff_uid', 'UID', [r'free\s*fire\s*uid', r'ff\s*uid', r'ffuid', r'uid']),
+    ('region', 'Region', [r'server\s*/\s*region', r'server', r'region']),
+    ('before_likes', 'Before Likes', [r'before\s*likes?', r'before']),
+    ('after_likes', 'After Likes', [r'after\s*likes?', r'after']),
+    ('likes_given', 'Likes Given', [
+        r'likes?\s*given', r'likes?\s*gained', r'gained\s*likes?',
+        r'given\s*likes?', r'likes?\s*added', r'added\s*likes?',
+        r'likes?\s*sent', r'sent\s*likes?', r'gained', r'given', r'added'
+    ]),
+]
+
+
+def parse_like_update_details(text):
+    if not text or not str(text).strip():
+        return None, ['Player', 'UID', 'Region', 'Before Likes', 'After Likes', 'Likes Given'], 'Empty update message.'
+
+    lines = [l.strip() for l in re.split(r'[\r\n|]+', str(text)) if l.strip()]
+    raw_found = {}
+
+    for raw_line in lines:
+        norm = normalize_like_update_text_for_labels(raw_line)
+        for key, label, patterns in LIKE_UPDATE_FIELD_DEFINITIONS:
+            if key in raw_found:
+                continue
+            matched = False
+            for pat in patterns:
+                m = re.search(rf'^[^\w]*\b({pat})\b[\s:;=\|~✦★»►▶➤『』亗【】\[\]\(\)*_#]*(.*)$', norm, re.IGNORECASE)
+                if m:
+                    val_start = m.start(2)
+                    raw_val = raw_line[val_start:].strip()
+                    clean_val = re.sub(r'^[\s:;=\|~✦★»►▶➤『』亗【】\[\]\(\)*_#]+', '', raw_val).strip()
+                    raw_found[key] = clean_val
+                    matched = True
+                    break
+            if matched:
+                break
+
+    missing = []
+    for key, label, _ in LIKE_UPDATE_FIELD_DEFINITIONS:
+        if key not in raw_found or not raw_found[key]:
+            missing.append(label)
+
+    if missing:
+        missing_str = ', '.join(missing)
+        return None, missing, f'Missing required field(s): {missing_str}'
+
+    # Process Player
+    player = re.sub(r'[\s~✦★»►▶➤『』亗【】\[\]\(\)*_#]+$', '', raw_found['player_name']).strip()
+    if not player or len(player) > 64:
+        return None, ['Player'], 'Invalid Player Name.'
+
+    # Process UID
+    uid_norm = unicodedata.normalize('NFKC', raw_found['ff_uid'])
+    uid_m = re.search(r'\d{6,20}', uid_norm)
+    if not uid_m:
+        return None, ['UID'], 'Invalid UID. UID must be 6 to 20 digits.'
+    uid = uid_m.group(0)
+
+    # Process Region
+    reg_norm = unicodedata.normalize('NFKC', raw_found['region'])
+    reg = re.sub(r'(?i)\b(?:region|server|servers)\b', '', reg_norm)
+    reg = re.sub(r'^[\s:;=\-|~✦★•»►▶➤『』亗【】\[\]\(\)*_#]+', '', reg)
+    reg = re.sub(r'[\s:;=\-|~✦★•»►▶➤『』亗【】\[\]\(\)*_#]+$', '', reg).strip()
+    if not reg or len(reg) > 32:
+        return None, ['Region'], 'Invalid Region.'
+
+    # Process Before Likes
+    b_norm = unicodedata.normalize('NFKC', raw_found['before_likes'])
+    b_m = re.search(r'\d[\d,]*', b_norm)
+    if not b_m:
+        return None, ['Before Likes'], 'Invalid Before Likes number.'
+    before_likes = int(b_m.group(0).replace(',', ''))
+
+    # Process After Likes
+    a_norm = unicodedata.normalize('NFKC', raw_found['after_likes'])
+    a_m = re.search(r'\d[\d,]*', a_norm)
+    if not a_m:
+        return None, ['After Likes'], 'Invalid After Likes number.'
+    after_likes = int(a_m.group(0).replace(',', ''))
+
+    # Process Likes Given
+    g_norm = unicodedata.normalize('NFKC', raw_found['likes_given'])
+    g_m = re.search(r'([+-]?\s*\d[\d,]*)', g_norm)
+    if not g_m:
+        return None, ['Likes Given'], 'Invalid Likes Given number.'
+    likes_given_raw = g_m.group(1).replace(' ', '')
+    likes_given = SignedInt(likes_given_raw)
+
+    if before_likes < 0:
+        return None, ['Before Likes'], 'Before Likes cannot be negative.'
+    if after_likes < before_likes:
+        return None, ['After Likes'], 'After Likes cannot be less than Before Likes.'
+    if int(likes_given) <= 0:
+        return None, ['Likes Given'], 'Likes Given must be greater than 0.'
+
+    result = ParsedLikeUpdate({
+        'player_name': player,
+        'ff_uid': uid,
+        'region': reg,
+        'before_likes': before_likes,
+        'after_likes': after_likes,
+        'likes_given': likes_given,
+    })
+    return result, [], None
+
+
+def parse_like_update_source(text):
+    res, _, _ = parse_like_update_details(text)
+    return res
 
 
 def like_update_identifier(update,message):
@@ -3827,9 +3988,9 @@ def like_update_identifier(update,message):
     raise ValueError('Telegram update has no stable identifier.')
 
 
-async def handle_like_success_report(update,context):
+async def handle_like_success_report(update,context,preparsed_source=None):
     message=update.effective_message
-    source=parse_like_update_source(message.text or message.caption or '')
+    source=preparsed_source or parse_like_update_source(message.text or message.caption or '')
     if not source:
         return False
     result_message=None
@@ -3859,7 +4020,8 @@ async def handle_like_success_report(update,context):
         if not result_message:
             target=int(order['target_likes'])
             previous_delivered=order['manual_likes']
-            total_delivered=min(target,previous_delivered+source['likes_given'])
+            likes_given_val=int(source['likes_given'])
+            total_delivered=min(target,previous_delivered+likes_given_val)
             remaining=max(target-total_delivered,0)
             progress=round(total_delivered*100/target,1)
             target_completed=total_delivered>=target
@@ -3873,9 +4035,9 @@ async def handle_like_success_report(update,context):
                 'ff_uid':source['ff_uid'],
                 'region':region,
                 'ff_level':str(ff_level),
-                'before_likes':f"{source['before_likes']:,}",
-                'after_likes':f"{source['after_likes']:,}",
-                'likes_given':f"{source['likes_given']:,}",
+                'before_likes':f"{int(source['before_likes']):,}",
+                'after_likes':f"{int(source['after_likes']):,}",
+                'likes_given':f"{likes_given_val:,}",
                 'target_likes':f'{target:,}',
                 'progress':f'{progress:g}',
                 'remaining':f'{remaining:,}',
@@ -3912,7 +4074,7 @@ async def handle_like_success_report(update,context):
                         'INSERT INTO order_events(order_id,event_type,details,created_by,created_at) '
                         'VALUES(?,?,?,?,?)',
                         (order['id'],'automatic_like_update',
-                         f"Source reported +{source['likes_given']}; previous "
+                         f"Source reported +{likes_given_val}; previous "
                          f"{previous_delivered}/{target}; total {total_delivered}/{target}; "
                          f"remaining {remaining}; target_completed={int(target_completed)}",
                          update.effective_user.id,now()))
