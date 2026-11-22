@@ -2,14 +2,22 @@
 Admin-managed FF UID routing, premium emoji message templates, channel publishing,
 support tickets, subscriptions, broadcasts, history and database backup.
 """
-import os, re, sqlite3, logging, datetime, uuid, asyncio, unicodedata
+import os, re, sqlite3, logging, datetime, uuid, asyncio, unicodedata, html, io
 from functools import wraps
 from contextlib import contextmanager
 from pathlib import Path
 from types import SimpleNamespace
-from urllib.parse import urlencode
+from urllib.parse import urlencode, quote_plus
 from dotenv import load_dotenv
-from telegram import Update, User, InlineKeyboardButton, InlineKeyboardMarkup, MessageEntity
+from telegram import Update, User, InlineKeyboardButton, InlineKeyboardMarkup, MessageEntity, InputFile
+try:
+    from telegram import CopyTextButton
+except ImportError:
+    CopyTextButton = None
+try:
+    import qrcode
+except ImportError:
+    qrcode = None
 from telegram.constants import ParseMode, KeyboardButtonStyle
 from telegram.error import BadRequest, NetworkError, TelegramError
 from telegram.ext import (Application, CommandHandler, CallbackQueryHandler,
@@ -729,6 +737,96 @@ def upi_payment_url(upi_id,amount_minor,order_id):
     })
 
 
+def generate_upi_qr_image(pay_url: str):
+    """Generate QR code image bytes as io.BytesIO for a given UPI pay URL."""
+    if qrcode is not None:
+        try:
+            qr = qrcode.QRCode(
+                version=None,
+                error_correction=qrcode.constants.ERROR_CORRECT_M,
+                box_size=10,
+                border=2,
+            )
+            qr.add_data(pay_url)
+            qr.make(fit=True)
+            img = qr.make_image(fill_color="black", back_color="white")
+            buf = io.BytesIO()
+            img.save(buf, format="PNG")
+            buf.seek(0)
+            return buf
+        except Exception:
+            log.exception("Could not generate local QR code image.")
+    return None
+
+
+def get_upi_qr_fallback_url(pay_url: str) -> str:
+    return f"https://api.qrserver.com/v1/create-qr-code/?size=400x400&data={quote_plus(pay_url)}"
+
+
+async def deliver_payment_screen(
+    target_message,
+    caption: str,
+    keyboard: InlineKeyboardMarkup,
+    pay_link: str,
+    custom_qr_file_id: str = "",
+    order_id_log: str = "",
+):
+    """Delivers payment screen with guaranteed QR code and easy-to-copy UPI details."""
+    # 1. If admin configured custom scanner QR file_id, try to send that first
+    if custom_qr_file_id:
+        try:
+            return await target_message.reply_photo(
+                photo=custom_qr_file_id,
+                caption=caption,
+                parse_mode=ParseMode.HTML,
+                reply_markup=keyboard,
+            )
+        except TelegramError:
+            log.warning("Could not send custom QR photo for order %s; trying document.", order_id_log)
+            try:
+                return await target_message.reply_document(
+                    document=custom_qr_file_id,
+                    caption=caption,
+                    parse_mode=ParseMode.HTML,
+                    reply_markup=keyboard,
+                )
+            except TelegramError:
+                log.warning("Could not send custom QR document for order %s; falling back to dynamic QR.", order_id_log)
+
+    # 2. Try dynamic in-memory QR image
+    buf = generate_upi_qr_image(pay_link)
+    if buf:
+        try:
+            buf.seek(0)
+            return await target_message.reply_photo(
+                photo=InputFile(buf, filename="payment_qr.png"),
+                caption=caption,
+                parse_mode=ParseMode.HTML,
+                reply_markup=keyboard,
+            )
+        except TelegramError:
+            log.warning("Could not send in-memory QR for order %s; trying QR API URL.", order_id_log)
+
+    # 3. Try fallback QR URL
+    try:
+        qr_url = get_upi_qr_fallback_url(pay_link)
+        return await target_message.reply_photo(
+            photo=qr_url,
+            caption=caption,
+            parse_mode=ParseMode.HTML,
+            reply_markup=keyboard,
+        )
+    except TelegramError:
+        log.warning("Could not send QR URL for order %s; falling back to text.", order_id_log)
+
+    # 4. Ultimate fallback to text if photo fails
+    return await target_message.reply_text(
+        caption + f"\n\n🔗 <b>Direct UPI Payment Link:</b>\n{html.escape(pay_link)}",
+        parse_mode=ParseMode.HTML,
+        reply_markup=keyboard,
+    )
+
+
 async def confirm_shop_order(q,context):
     likes=context.user_data.get('shop_likes')
     uid=context.user_data.get('shop_uid')
@@ -768,7 +866,7 @@ async def confirm_shop_order(q,context):
                 payment_settings={row['key']:row['value'] for row in configured}
                 upi_id=payment_settings.get('upi_id','').strip()
                 qr_file_id=payment_settings.get('payment_qr_file_id','').strip()
-                if not upi_id or not qr_file_id:
+                if not upi_id:
                     payment_setup_missing=True
                 else:
                     user=q.from_user
@@ -802,51 +900,48 @@ async def confirm_shop_order(q,context):
             ]]))
     if payment_setup_missing:
         return await q.message.reply_text(
-            'Payment setup is incomplete. Please contact customer support; '
+            'Payment setup is incomplete (UPI ID is not configured). Please contact customer support; '
             'no order has been created.')
     clear_shop_checkout(context)
-    payment_text=(
-        '💳 PHANTOM PAYMENT GATEWAY\n\n'
-        f'🧾 Order ID: {order_id}\n'
-        f'🎮 FF UID: {uid}\n'
-        f'❤️ Package: {shop_package_name(likes)}\n'
-        f'💰 Amount: {format_price_minor(package_price)}\n\n'
-        f'🏦 UPI ID: {upi_id}\n\n'
-        '👇 Complete your payment. Then upload your payment screenshot. '
-        'An admin must verify it manually; screenshots are not auto-approved.')
     pay_link=upi_payment_url(upi_id,package_price,order_id)
-    keyboard=InlineKeyboardMarkup([
-        [InlineKeyboardButton(
-            '💳 PAY USING UPI',url=pay_link,
-            style=KeyboardButtonStyle.SUCCESS)],
-        [InlineKeyboardButton(
+    payment_caption=(
+        '💳 <b>PHANTOM PAYMENT GATEWAY</b>\n\n'
+        f'🧾 <b>Order ID:</b> <code>{html.escape(str(order_id))}</code>\n'
+        f'🎮 <b>FF UID:</b> <code>{html.escape(str(uid))}</code>\n'
+        f'❤️ <b>Package:</b> {html.escape(shop_package_name(likes))}\n'
+        f'💰 <b>Amount:</b> <b>{html.escape(format_price_minor(package_price))}</b>\n\n'
+        f'🏦 <b>UPI ID:</b> <i>(Tap to copy)</i>\n'
+        f'<code>{html.escape(upi_id)}</code>\n\n'
+        '📸 <b>Scan the QR code above or pay using UPI ID.</b>\n'
+        '👇 After payment, upload your payment screenshot. '
+        'An admin will verify it manually.')
+    keyboard_rows=[]
+    first_row=[]
+    if CopyTextButton is not None:
+        first_row.append(InlineKeyboardButton('📋 Copy UPI ID',copy_text=CopyTextButton(upi_id)))
+    first_row.append(InlineKeyboardButton('💳 Pay via UPI App',url=pay_link,style=KeyboardButtonStyle.SUCCESS))
+    keyboard_rows.append(first_row)
+    keyboard_rows.append([
+        InlineKeyboardButton(
             '📸 UPLOAD PAYMENT SCREENSHOT',
             callback_data=f'shop:upload:{order_id}',
-            style=KeyboardButtonStyle.PRIMARY)],
+            style=KeyboardButtonStyle.PRIMARY)
     ])
+    keyboard=InlineKeyboardMarkup(keyboard_rows)
     try:
-        await q.message.reply_photo(
-            photo=qr_file_id,caption=payment_text,reply_markup=keyboard)
+        await deliver_payment_screen(
+            target_message=q.message,
+            caption=payment_caption,
+            keyboard=keyboard,
+            pay_link=pay_link,
+            custom_qr_file_id=qr_file_id,
+            order_id_log=str(order_id),
+        )
     except TelegramError:
-        log.exception('Could not send shop payment QR for order %s',order_id)
-        safe_keyboard=InlineKeyboardMarkup([[
-            InlineKeyboardButton(
-                '📸 UPLOAD PAYMENT SCREENSHOT',
-                callback_data=f'shop:upload:{order_id}',
-                style=KeyboardButtonStyle.PRIMARY)
-        ]])
-        try:
-            await q.message.reply_text(
-                payment_text+'\n\n'
-                f'UPI payment intent (open in a UPI app):\n{pay_link}\n\n'
-                '⚠️ If the QR preview or PAY USING UPI button is unsupported by your Telegram '
-                'client, use the configured UPI ID and QR.',
-                reply_markup=safe_keyboard)
-        except TelegramError:
-            log.exception('Could not deliver payment instructions for shop order %s',order_id)
-            await q.message.reply_text(
-                f'Order {order_id} was saved, but payment instructions could not be sent. '
-                'Please contact customer support before paying.')
+        log.exception('Could not deliver payment instructions for shop order %s',order_id)
+        await q.message.reply_text(
+            f'Order {order_id} was saved, but payment instructions could not be sent. '
+            'Please contact customer support before paying.')
 
 
 def shop_payment_admin_caption(order):
@@ -1162,10 +1257,10 @@ async def submit_duration_order_request(q,context):
             reply_markup=main_keyboard(user.id))
     upi_id=setting('upi_id').strip()
     qr_file_id=setting('payment_qr_file_id').strip()
-    if not upi_id or not qr_file_id:
+    if not upi_id:
         return await q.message.edit_text(
-            'Payment setup is incomplete, so no order was created. Please contact an admin '
-            'and try again after UPI details and the payment QR are configured.',
+            'Payment setup is incomplete (UPI ID is not configured), so no order was created. Please contact an admin '
+            'and try again after UPI details are configured.',
             reply_markup=InlineKeyboardMarkup([[
                 InlineKeyboardButton(
                     '🔄 Try again',callback_data='order:confirm',
@@ -1196,37 +1291,45 @@ async def submit_duration_order_request(q,context):
              user.id,now()))
     for key in ('awaiting_order_confirmation','order_days','order_price_minor','order_uid'):
         context.user_data.pop(key,None)
-    payment_text=(
-        '💳 PAYMENT DETAILS\n\n'
-        f'🆔 Order ID: {order_id}\n'
-        f'📦 Package: {days} Days\n'
-        f'💰 Amount: {format_price_minor(price_minor)}\n\n'
-        f'🏦 UPI ID: {upi_id}\n\n'
-        '📸 Scan the QR below to make payment. After paying, tap the button and upload '
-        'your payment screenshot as a photo. An admin must approve it before the order '
-        'is marked paid.')
-    upload_button=InlineKeyboardMarkup([[
+    pay_link=upi_payment_url(upi_id,price_minor,order_id)
+    payment_caption=(
+        '💳 <b>PAYMENT DETAILS</b>\n\n'
+        f'🆔 <b>Order ID:</b> <code>{html.escape(str(order_id))}</code>\n'
+        f'📦 <b>Package:</b> {days} Days ({total_likes} Likes)\n'
+        f'💰 <b>Amount:</b> <b>{html.escape(format_price_minor(price_minor))}</b>\n\n'
+        f'🏦 <b>UPI ID:</b> <i>(Tap to copy)</i>\n'
+        f'<code>{html.escape(upi_id)}</code>\n\n'
+        '📸 <b>Scan the QR code above or pay using UPI ID.</b>\n'
+        '👇 After paying, tap the button below and upload your payment screenshot as a photo.')
+    keyboard_rows=[]
+    first_row=[]
+    if CopyTextButton is not None:
+        first_row.append(InlineKeyboardButton('📋 Copy UPI ID',copy_text=CopyTextButton(upi_id)))
+    first_row.append(InlineKeyboardButton('💳 Pay via UPI App',url=pay_link,style=KeyboardButtonStyle.SUCCESS))
+    keyboard_rows.append(first_row)
+    keyboard_rows.append([
         InlineKeyboardButton(
             '📤 Upload Payment Screenshot',
             callback_data=f'payment:upload:{request_id}',
-            style=KeyboardButtonStyle.SUCCESS)
-    ]])
+            style=KeyboardButtonStyle.PRIMARY)
+    ])
+    upload_button=InlineKeyboardMarkup(keyboard_rows)
     try:
-        await q.message.reply_photo(
-            photo=qr_file_id,caption=payment_text,reply_markup=upload_button)
+        await deliver_payment_screen(
+            target_message=q.message,
+            caption=payment_caption,
+            keyboard=upload_button,
+            pay_link=pay_link,
+            custom_qr_file_id=qr_file_id,
+            order_id_log=str(order_id),
+        )
     except TelegramError:
-        log.exception('Could not send payment QR for order %s',order_id)
-        try:
-            await q.message.reply_text(
-                payment_text + '\n\n⚠️ The QR could not be displayed; use the UPI ID above.',
-                reply_markup=upload_button)
-        except TelegramError:
-            log.exception('Could not send payment instructions for order %s',order_id)
-            await q.message.edit_text(
-                f'Order #{order_id} was created, but payment instructions could not be sent. '
-                'Please contact support before paying.',
-                reply_markup=main_keyboard(user.id))
-            return
+        log.exception('Could not send payment instructions for order %s',order_id)
+        await q.message.edit_text(
+            f'Order #{order_id} was created, but payment instructions could not be sent. '
+            'Please contact support before paying.',
+            reply_markup=main_keyboard(user.id))
+        return
     await q.message.edit_text(
         f'✅ Order #{order_id} created. Complete payment using the details below, '
         'then upload the screenshot for admin approval.',
@@ -3003,11 +3106,15 @@ async def shop_prices(update,context):
 async def payment_settings(update,context):
     upi_id=setting('upi_id').strip()
     qr_configured=bool(setting('payment_qr_file_id').strip())
+    qr_mode = "Custom scanner image" if qr_configured else ("Auto-generated dynamic QR (Active)" if upi_id else "Not configured")
+    upi_line = f'🏦 <b>UPI ID:</b> <code>{html.escape(upi_id)}</code>\n' if upi_id else '🏦 <b>UPI ID:</b> Not configured\n'
     await update.effective_message.reply_text(
-        '🔰 PHANTOM PAYMENT CONTROL PANEL\n\n'
-        f'UPI ID: {upi_id or "Not configured"}\n'
-        f'Payment QR: {"Configured" if qr_configured else "Not configured"}\n\n'
-        'Configure both UPI ID and QR before accepting customer orders.')
+        '🔰 <b>PHANTOM PAYMENT CONTROL PANEL</b>\n\n'
+        f'{upi_line}'
+        f'📸 <b>Payment QR:</b> {qr_mode}\n\n'
+        'Orders will automatically display the QR code and copyable UPI ID. '
+        'Use /setupi to change the UPI ID and /setscanner to upload an optional custom QR image.',
+        parse_mode=ParseMode.HTML)
 
 
 @admin_only
@@ -3608,14 +3715,21 @@ async def setupi(update,context):
         return await update.message.reply_text(
             'Invalid UPI ID. Use a valid handle such as phantom@upi.')
     set_setting('upi_id',upi_id)
-    await update.message.reply_text('✅ UPI ID saved. Future orders will use the new ID.')
+    await update.message.reply_text(
+        f'✅ UPI ID saved: <code>{html.escape(upi_id)}</code>\n\n'
+        'Future checkouts will show this UPI ID (with one-tap copy button) and automatically display the payment QR code.',
+        parse_mode=ParseMode.HTML)
 
 
 @admin_only
 async def showupi(update,context):
     upi_id=setting('upi_id').strip()
-    await update.message.reply_text(
-        f'Configured UPI ID: {upi_id}' if upi_id else 'No UPI ID is configured.')
+    if upi_id:
+        await update.message.reply_text(
+            f'🏦 <b>Configured UPI ID:</b> <code>{html.escape(upi_id)}</code>\n<i>(Tap to copy)</i>',
+            parse_mode=ParseMode.HTML)
+    else:
+        await update.message.reply_text('No UPI ID is configured. Use /setupi UPI_ID to configure one.')
 
 
 @admin_only
@@ -3646,19 +3760,40 @@ async def setscanner(update,context):
 @admin_only
 async def showscanner(update,context):
     file_id=setting('payment_qr_file_id').strip()
-    if not file_id:
-        return await update.message.reply_text('No payment QR is configured.')
-    try:
-        await context.bot.send_photo(
-            chat_id=update.effective_chat.id,
-            photo=file_id,
-            caption='Current payment QR code.')
-    except TelegramError:
-        log.exception('Could not preview the configured payment QR.')
-        return await update.message.reply_text(
-            '❌ Telegram could not display the saved QR. It has not been removed; '
-            'reply to a new QR image with /setscanner to replace it.')
-    await update.message.reply_text('✅ Current payment QR sent above.')
+    upi_id=setting('upi_id').strip()
+    if file_id:
+        try:
+            await context.bot.send_photo(
+                chat_id=update.effective_chat.id,
+                photo=file_id,
+                caption='Configured Payment QR (Custom Scanner)')
+            return await update.message.reply_text('✅ Current payment QR sent above.')
+        except TelegramError:
+            try:
+                await context.bot.send_document(
+                    chat_id=update.effective_chat.id,
+                    document=file_id,
+                    caption='Configured Payment QR (Custom Scanner Document)')
+                return await update.message.reply_text('✅ Current payment QR sent above.')
+            except TelegramError:
+                log.exception('Could not preview the configured payment QR.')
+    if upi_id:
+        pay_url=upi_payment_url(upi_id, 10000, 'SAMPLE')
+        buf=generate_upi_qr_image(pay_url)
+        if buf:
+            buf.seek(0)
+            try:
+                await context.bot.send_photo(
+                    chat_id=update.effective_chat.id,
+                    photo=InputFile(buf, filename='auto_upi_qr.png'),
+                    caption=f'ℹ️ Custom scanner image is not uploaded.\nAuto-generated dynamic QR is active for: {upi_id}')
+                return await update.message.reply_text('✅ Dynamic UPI QR sent above.')
+            except TelegramError:
+                pass
+    if not file_id and not upi_id:
+        await update.message.reply_text('No payment QR or UPI ID is configured. Use /setupi to set your UPI ID.')
+    else:
+        await update.message.reply_text('❌ Could not preview QR code. Use /setupi or /setscanner to reconfigure.')
 
 
 @admin_only

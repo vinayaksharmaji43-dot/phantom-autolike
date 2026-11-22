@@ -147,10 +147,9 @@ LIKES-BASED SHOP AND MANUAL PAYMENTS
   Orders snapshot their price, UPI ID, and QR file ID, so later changes do not
   modify existing orders.
 - After confirmation, the bot creates a unique `PH-XXXXXXXX` order, displays
-  the QR, UPI details, an order-specific `upi://pay` intent, and a compulsory
-  screenshot-upload button. UPI intent opening depends on the customer's
-  Telegram client/device and installed UPI apps; use the displayed UPI ID and
-  QR if a client does not open the intent.
+  the QR code, tap-to-copy UPI ID (`<code>...</code>` and a Copy button), an order-specific
+  `upi://pay` intent, and a compulsory screenshot-upload button. If no custom scanner QR
+  is configured, the bot automatically generates and sends a dynamic UPI QR code.
 - A screenshot changes the order to PAYMENT_PENDING and is sent as a photo to
   admins with approval/rejection buttons. Screenshots are not payment proof by
   themselves: only an authorized admin can approve. Approval marks payment PAID
@@ -193,9 +192,12 @@ PAYMENT SETUP
 - To save a QR, send the QR image to the bot, reply to that image with
   `/setscanner`. `/showscanner` previews the saved QR and `/removescanner`
   removes it. A bad or non-photo reply does not replace the saved image.
-- Configure both a UPI ID and QR before customers check out. Customer orders
-  remain unpaid until a buyer uploads a screenshot and an admin presses
-  APPROVE PAYMENT. Use `/pendingpayments` to resend any proofs awaiting review.
+- Configure at least a UPI ID with `/setupi`. An uploaded custom scanner QR
+  (`/setscanner`) is optional: if no custom QR is set or if delivering the custom
+  image fails, the bot automatically generates and sends a dynamic UPI QR code
+  with the exact order details. Customer orders remain unpaid until a buyer uploads
+  a screenshot and an admin presses APPROVE PAYMENT. Use `/pendingpayments` to
+  resend any proofs awaiting review.
 - The database stores Telegram's photo `file_id`, not a local QR file path.
 
 ADMIN ACCESS AND DASHBOARD
