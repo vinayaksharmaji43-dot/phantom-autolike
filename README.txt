@@ -108,6 +108,7 @@ ADMIN COMMANDS
 /setmessage
 /registrationtemplate
 /likeupdatetemplate
+/automaticuidupdate
 /senduid FF_UID
 /forwarduid FF_UID
 /setchannel https://t.me/PublicChannel
@@ -164,8 +165,7 @@ LIKES-BASED SHOP AND MANUAL PAYMENTS
   forward status transitions and notifies the buyer. Customers can resume
   screenshot submission from `/myorders` after a bot restart.
 - The new shop tables are created without deleting or resetting existing
-  tables, UID links, duration orders, settings, or other bot data. No message
-  auto-deletion is implemented.
+  tables, UID links, duration orders, settings, or other bot data.
 
 CUSTOMER DYNAMIC AUTO-LIKE PRICING
 ----------------------------------
@@ -239,6 +239,20 @@ UID AND ORDER TRACKING
   report has Send to Customer, Forward to Group, and Send to Both buttons. Group
   delivery uses the existing configured CHANNEL_ID. Progress is cumulative
   Likes Given against the order's Targeted Likes; remaining is never below zero.
+- Admin Panel > AUTOMATION & DELIVERY > Start UID Update starts the same guided
+  preview workflow; `/automaticuidupdate` is also available. Submitted fields
+  can appear in any order. The panel separately controls automatic message
+  detection and admin-message auto-delete; both settings persist in SQLite.
+  Auto-delete defaults OFF, applies only to processed, non-command messages
+  sent by admins, and skips messages needed for unfinished admin workflows. It
+  never deletes bot-generated previews or success/error replies. Telegram
+  permission errors are logged without interrupting the bot.
+- Each Telegram update ID is stored before progress is counted, so redelivered
+  updates cannot increase an order twice. Report records include previous and
+  total progress, target completion, and remaining likes. Customer/channel
+  delivery attempts are recorded in SQLite; duplicate successful or
+  in-progress delivery callbacks are not sent twice. A delivery interrupted by
+  a restart is marked unknown and is not automatically retried.
 - `/allorders` lists all historical AutoLike and likes-shop orders with filters
   and pagination. `/allorderinfo ORDER_ID` displays combined details and allowed
   status actions. `/orderstats` counts all historical orders, reports confirmed

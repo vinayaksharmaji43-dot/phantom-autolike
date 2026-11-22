@@ -11,7 +11,7 @@ from urllib.parse import urlencode
 from dotenv import load_dotenv
 from telegram import Update, User, InlineKeyboardButton, InlineKeyboardMarkup, MessageEntity
 from telegram.constants import ParseMode, KeyboardButtonStyle
-from telegram.error import BadRequest, TelegramError
+from telegram.error import BadRequest, NetworkError, TelegramError
 from telegram.ext import (Application, CommandHandler, CallbackQueryHandler,
     MessageHandler, ContextTypes, filters)
 
@@ -91,6 +91,9 @@ def init_db():
         CREATE TABLE IF NOT EXISTS autolike_orders(id INTEGER PRIMARY KEY AUTOINCREMENT, ff_uid TEXT, user_id INTEGER, player_name TEXT, target_likes INTEGER, manual_likes INTEGER NOT NULL DEFAULT 0, status TEXT DEFAULT 'pending', created_at TEXT, payment_status TEXT NOT NULL DEFAULT 'not_required', region TEXT, ff_level INTEGER);
         CREATE TABLE IF NOT EXISTS order_events(id INTEGER PRIMARY KEY AUTOINCREMENT, order_id INTEGER NOT NULL, event_type TEXT NOT NULL, details TEXT NOT NULL, created_by INTEGER NOT NULL, created_at TEXT NOT NULL);
         CREATE TABLE IF NOT EXISTS like_update_reports(report_id TEXT PRIMARY KEY, order_id INTEGER NOT NULL, ff_uid TEXT NOT NULL, admin_id INTEGER NOT NULL, user_id INTEGER NOT NULL, report_text TEXT NOT NULL, customer_sent INTEGER NOT NULL DEFAULT 0, group_sent INTEGER NOT NULL DEFAULT 0, created_at TEXT NOT NULL);
+        CREATE TABLE IF NOT EXISTS processed_like_updates(update_id TEXT PRIMARY KEY, source_chat_id INTEGER, source_message_id INTEGER, order_id INTEGER NOT NULL, report_id TEXT NOT NULL UNIQUE, processed_at TEXT NOT NULL);
+        CREATE TABLE IF NOT EXISTS like_update_deliveries(id INTEGER PRIMARY KEY AUTOINCREMENT, report_id TEXT NOT NULL, destination TEXT NOT NULL, status TEXT NOT NULL, attempts INTEGER NOT NULL DEFAULT 0, last_error TEXT, started_at TEXT, delivered_at TEXT, telegram_message_id INTEGER, UNIQUE(report_id,destination));
+        CREATE TABLE IF NOT EXISTS command_settings(command TEXT PRIMARY KEY, enabled INTEGER NOT NULL CHECK(enabled IN (0,1)), updated_by INTEGER, updated_at TEXT NOT NULL);
         CREATE TABLE IF NOT EXISTS like_prices(likes INTEGER PRIMARY KEY, price_minor INTEGER NOT NULL, updated_by INTEGER NOT NULL, updated_at TEXT NOT NULL);
         CREATE TABLE IF NOT EXISTS customer_order_requests(id INTEGER PRIMARY KEY AUTOINCREMENT, user_id INTEGER NOT NULL, ff_uid TEXT NOT NULL, target_likes INTEGER NOT NULL, price_minor INTEGER NOT NULL, status TEXT NOT NULL DEFAULT 'pending', created_at TEXT NOT NULL, order_id INTEGER);
         CREATE TABLE IF NOT EXISTS duration_package_prices(days INTEGER PRIMARY KEY, price_minor INTEGER NOT NULL, updated_by INTEGER NOT NULL, updated_at TEXT NOT NULL);
@@ -121,6 +124,18 @@ def init_db():
                 ('ff_level', 'INTEGER')):
             if column not in account_columns:
                 c.execute(f'ALTER TABLE ff_accounts ADD COLUMN {column} {definition}')
+        report_columns = {
+            row['name'] for row in c.execute('PRAGMA table_info(like_update_reports)')
+        }
+        for column, definition in (
+                ('previous_delivered', 'INTEGER NOT NULL DEFAULT 0'),
+                ('total_delivered', 'INTEGER NOT NULL DEFAULT 0'),
+                ('remaining', 'INTEGER NOT NULL DEFAULT 0'),
+                ('progress_percent', 'REAL NOT NULL DEFAULT 0'),
+                ('target_completed', 'INTEGER NOT NULL DEFAULT 0')):
+            if column not in report_columns:
+                c.execute(
+                    f'ALTER TABLE like_update_reports ADD COLUMN {column} {definition}')
         request_columns = {
             row['name'] for row in c.execute('PRAGMA table_info(duration_order_requests)')
         }
@@ -160,6 +175,22 @@ def init_db():
             c.execute(
                 'INSERT OR IGNORE INTO settings(key,value) VALUES(?,?)',
                 (key,value))
+        c.execute(
+            "INSERT OR IGNORE INTO settings(key,value) VALUES('admin_auto_delete','0')")
+        c.execute(
+            'INSERT OR IGNORE INTO command_settings(command,enabled,updated_by,updated_at) '
+            "VALUES('automatic_uid_update',1,?,?)",
+            (ADMIN_ID,now()))
+        c.execute(
+            "UPDATE like_update_deliveries SET status='unknown',"
+            "last_error='Bot restarted while delivery was in progress' "
+            "WHERE status='sending'")
+        for destination, flag in (('customer','customer_sent'),('channel','group_sent')):
+            c.execute(
+                'INSERT OR IGNORE INTO like_update_deliveries('
+                'report_id,destination,status,attempts,delivered_at) '
+                f'SELECT report_id,?,\'sent\',1,created_at FROM like_update_reports WHERE {flag}=1',
+                (destination,))
         if DEFAULT_CHANNEL_ID: c.execute("INSERT OR IGNORE INTO settings VALUES('channel_id', ?)", (DEFAULT_CHANNEL_ID,))
         if DEFAULT_CHANNEL_LINK: c.execute("INSERT OR IGNORE INTO settings VALUES('channel_link', ?)", (DEFAULT_CHANNEL_LINK,))
         migration_done = c.execute(
@@ -198,6 +229,41 @@ def payment_qr_file_id_from_message(message):
 
 def set_setting(key, value):
     with db() as c: c.execute('INSERT INTO settings(key,value) VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value', (key, str(value)))
+
+
+def setting_enabled(key, default=False):
+    value=setting(key,'1' if default else '0').strip().casefold()
+    return value in {'1','true','yes','on'}
+
+
+def command_enabled(command, default=True):
+    with db() as c:
+        row=c.execute(
+            'SELECT enabled FROM command_settings WHERE command=?',(command,)
+        ).fetchone()
+    return bool(row['enabled']) if row else default
+
+
+def set_command_enabled(command, enabled, updated_by):
+    with db() as c:
+        c.execute(
+            'INSERT INTO command_settings(command,enabled,updated_by,updated_at) '
+            'VALUES(?,?,?,?) ON CONFLICT(command) DO UPDATE SET '
+            'enabled=excluded.enabled,updated_by=excluded.updated_by,'
+            'updated_at=excluded.updated_at',
+            (command,int(bool(enabled)),updated_by,now()))
+
+
+def has_admin_workflow(context):
+    return any(context.user_data.get(key) for key in (
+        'pending_admin_command','awaiting_forward','awaiting_template',
+        'awaiting_broadcast_target','awaiting_broadcast_message',
+        'awaiting_payment_qr_upload','registration_wizard',
+        'registration_wizard_step','awaiting_managed_template',
+        'awaiting_like_success_report','reply_ticket',
+        'shop_awaiting_uid','shop_awaiting_confirmation',
+        'shop_awaiting_payment_screenshot_order_id','awaiting_order_uid',
+        'awaiting_order_confirmation','awaiting_payment_proof_request_id'))
 
 
 def all_admin_ids():
@@ -241,7 +307,8 @@ class AdminPanelMessageProxy:
                    ('pending_admin_command','awaiting_forward','awaiting_template',
                     'awaiting_broadcast_target','awaiting_broadcast_message',
                     'awaiting_payment_qr_upload','registration_wizard',
-                    'registration_wizard_step','awaiting_managed_template')):
+                    'registration_wizard_step','awaiting_managed_template',
+                    'awaiting_like_success_report')):
                 kwargs['reply_markup']=admin_cancel_keyboard()
             else:
                 kwargs['reply_markup']=admin_result_keyboard(self._context)
@@ -1715,6 +1782,15 @@ async def handle_message(update, context):
         if context.user_data.get('awaiting_managed_template'):
             await handle_managed_template_message(update,context)
             return
+        if context.user_data.get('awaiting_like_success_report'):
+            if not parse_like_update_source(m.text or m.caption or ''):
+                await m.reply_text(
+                    '⚠️ I could not read that update. Send Player, UID, Region, '
+                    'Before Likes, After Likes, and Likes Given; your update is still awaited.')
+                return
+            context.user_data.pop('awaiting_like_success_report',None)
+            await handle_like_success_report(update,context)
+            return
         if await handle_admin_broadcast_input(update,context):
             return
         if context.user_data.get('awaiting_payment_qr_upload'):
@@ -1803,11 +1879,31 @@ async def handle_message(update, context):
                 try: await context.bot.copy_message(row['user_id'],m.chat_id,m.message_id); await m.reply_text(f'✅ Reply sent for {tid}.')
                 except Exception as e: await m.reply_text(f'❌ Could not send reply: {e}')
             return
-        if await handle_like_success_report(update,context):
+        if (command_enabled('automatic_uid_update')
+                and await handle_like_success_report(update,context)):
             return
         # Admin's ordinary messages are not treated as customer tickets.
         return
     await create_ticket_message(update,context)
+
+
+async def handle_admin_auto_delete(update,context):
+    message=update.effective_message
+    user=update.effective_user
+    if (not message or not user or not is_admin(user.id)
+            or getattr(getattr(message,'from_user',None),'is_bot',False)
+            or not setting_enabled('admin_auto_delete')
+            or has_admin_workflow(context)):
+        return
+    try:
+        await message.delete()
+    except TelegramError as exc:
+        log.warning(
+            'Could not auto-delete admin message %s in chat %s (%s)',
+            getattr(message,'message_id',None),
+            getattr(message,'chat_id',None),
+            type(exc).__name__)
+
 
 def admin_help_text():
     descriptions = {
@@ -1853,6 +1949,7 @@ def admin_help_text():
         'setmessage': '— Then send the text or media template to save/replace it.',
         'registrationtemplate': '— Manage the registration activation template.',
         'likeupdatetemplate': '— Manage the automatic like-update report template.',
+        'automaticuidupdate': '— Start the guided Like Update report workflow.',
         'senduid': 'FF_UID — Send the saved template to the registered owner.',
         'forwarduid': 'FF_UID — Send the template to the owner and forward that exact message to the channel.',
         'send': 'USER_TG_ID MESSAGE — Send a direct message.',
@@ -1980,6 +2077,9 @@ ADMIN_PANEL_CATEGORIES = {
         ('📊 Payment history', 'paymenthistory'),
         ('⚙️ Payment settings', 'paymentsettings'),
     ),
+    'automation': (
+        ('⚡ Automatic UID Update', 'automaticuidupdate'),
+    ),
 }
 
 OWNER_PANEL_COMMANDS = (
@@ -2015,6 +2115,7 @@ ADMIN_PANEL_PROMPTS = {
     'orderinfo': 'Send a shop Order ID such as PH-1234ABCD.',
     'allorderinfo': 'Send an AutoLike order ID (AL-123) or a shop order ID (PH-1234ABCD).',
     'setorderstatus': 'Send: ORDER_ID STATUS (PROCESSING, COMPLETED, or CANCELLED).',
+    'automaticuidupdate': 'Send a Like Update message with Player, UID, Region, Before Likes, After Likes, and Likes Given.',
 }
 
 ADMIN_PANEL_DIRECT_COMMANDS = {
@@ -2025,7 +2126,7 @@ ADMIN_PANEL_DIRECT_COMMANDS = {
     'showupi', 'removeupi', 'setscanner', 'showscanner',
     'removescanner', 'pendingpayments',
     'shopprices','paymenthistory','paymentsettings','orders',
-    'pending','orderstats',
+    'pending','orderstats','automaticuidupdate',
 }
 
 ADMIN_PANEL_ACTIONS = {
@@ -2035,6 +2136,7 @@ ADMIN_PANEL_ACTIONS = {
     'reports': '📊 Reports',
     'pricing': '💰 Pricing & Requests',
     'payments': '💳 PAYMENT & PRICING',
+    'automation': '⚙️ AUTOMATION & DELIVERY',
 }
 
 
@@ -2072,6 +2174,8 @@ def admin_category_keyboard(category, user_id):
     else:
         commands = ADMIN_PANEL_CATEGORIES.get(category, ())
         title = ADMIN_PANEL_ACTIONS.get(category,'ADMIN MENU')
+    if category == 'automation':
+        return title, automation_settings_keyboard()
     rows = [
         [
             InlineKeyboardButton(
@@ -2084,6 +2188,37 @@ def admin_category_keyboard(category, user_id):
     ]
     rows.append([InlineKeyboardButton('⬅️ Main menu', callback_data='admin:menu')])
     return title, InlineKeyboardMarkup(rows)
+
+
+def automation_settings_keyboard():
+    auto_updates=command_enabled('automatic_uid_update')
+    auto_delete=setting_enabled('admin_auto_delete')
+    return InlineKeyboardMarkup([
+        [InlineKeyboardButton(
+            '⚡ Start UID Update',
+            callback_data='admin:cmd:automaticuidupdate',
+            style=KeyboardButtonStyle.SUCCESS)],
+        [InlineKeyboardButton(
+            f'🔄 Automatic UID Update Command: {"ON" if auto_updates else "OFF"}',
+            callback_data='admin:automation:toggle:autodetect',
+            style=KeyboardButtonStyle.SUCCESS if auto_updates else KeyboardButtonStyle.DANGER)],
+        [InlineKeyboardButton(
+            f'🗑 Admin Auto-Delete: {"ON" if auto_delete else "OFF"}',
+            callback_data='admin:automation:toggle:autodelete',
+            style=KeyboardButtonStyle.SUCCESS if auto_delete else KeyboardButtonStyle.DANGER)],
+        [InlineKeyboardButton('⬅️ Main menu',callback_data='admin:menu')],
+    ])
+
+
+def automation_settings_text():
+    auto_updates='ON' if command_enabled('automatic_uid_update') else 'OFF'
+    auto_delete='ON' if setting_enabled('admin_auto_delete') else 'OFF'
+    return (
+        '⚙️ AUTOMATION & DELIVERY\n\n'
+        f'Automatic UID Update command/detection: {auto_updates}\n'
+        f'Admin-message auto-delete: {auto_delete}\n\n'
+        'Auto-delete applies only to processed, non-command admin messages. '
+        'Bot previews, replies, and messages needed to finish an admin workflow are kept.')
 
 
 def admin_cancel_keyboard():
@@ -2201,7 +2336,7 @@ def clear_admin_flow(context):
             'awaiting_payment_qr_upload','registration_wizard',
             'registration_wizard_step','registration_wizard_editing',
             'awaiting_managed_template','managed_template_draft',
-            'managed_template_draft_type'):
+            'managed_template_draft_type','awaiting_like_success_report'):
         context.user_data.pop(key,None)
 
 
@@ -2230,7 +2365,28 @@ async def handle_admin_panel_callback(q, context):
             return
         context.user_data['admin_panel_category']=category
         title, keyboard = admin_category_keyboard(category, q.from_user.id)
+        if category=='automation':
+            title=automation_settings_text()
         await edit_admin_panel(context,title, reply_markup=keyboard)
+        return
+    if action.startswith('automation:toggle:'):
+        setting_name=action.removeprefix('automation:toggle:')
+        if setting_name=='autodetect':
+            set_command_enabled(
+                'automatic_uid_update',
+                not command_enabled('automatic_uid_update'),
+                q.from_user.id)
+        elif setting_name=='autodelete':
+            set_setting(
+                'admin_auto_delete',
+                not setting_enabled('admin_auto_delete'))
+        else:
+            await edit_admin_panel(context,'Unknown automation setting.')
+            return
+        context.user_data['admin_panel_category']='automation'
+        await edit_admin_panel(
+            context,automation_settings_text(),
+            reply_markup=automation_settings_keyboard())
         return
     if action.startswith('broadcast:target:'):
         target=normalize_broadcast_target(
@@ -3601,6 +3757,27 @@ async def update_likes(update, context):
     await update.message.reply_text('✅ Manual progress recorded. Buyer notice attempted; this bot does not deliver likes.')
 
 
+@admin_only
+async def automatic_uid_update(update,context):
+    if not command_enabled('automatic_uid_update'):
+        await update.effective_message.reply_text(
+            '⚠️ Automatic UID Update is OFF. Turn it on in Admin Panel > '
+            'AUTOMATION & DELIVERY.')
+        return
+    context.user_data['awaiting_like_success_report']=True
+    await update.effective_message.reply_text(
+        '⚡ AUTOMATIC UID UPDATE\n\n'
+        'Send the Like Update details in any order, with these labels:\n'
+        'Player: Example\n'
+        'UID: 1234567890\n'
+        'Region: IND\n'
+        'Before Likes: 1,500\n'
+        'After Likes: 2,500\n'
+        'Likes Given: +1,000\n\n'
+        'The report preview will be generated automatically. Use Cancel in the '
+        'admin panel to leave this workflow.')
+
+
 def parse_like_update_source(text):
     if not re.search(
             r'(?im)^\s*(?:\U0001f451\ufe0f?)?\s*PHANTOM AUTOLIKE SUCCESS\s*$',
@@ -3639,65 +3816,118 @@ def parse_like_update_source(text):
     return found
 
 
+def like_update_identifier(update,message):
+    update_id=getattr(update,'update_id',None)
+    if update_id is not None:
+        return f'tg-update:{update_id}'
+    chat_id=getattr(message,'chat_id',None)
+    message_id=getattr(message,'message_id',None)
+    if chat_id is not None and message_id is not None:
+        return f'tg-message:{chat_id}:{message_id}'
+    raise ValueError('Telegram update has no stable identifier.')
+
+
 async def handle_like_success_report(update,context):
     message=update.effective_message
     source=parse_like_update_source(message.text or message.caption or '')
     if not source:
         return False
+    result_message=None
     with db() as c:
         account=c.execute(
             'SELECT * FROM ff_accounts WHERE ff_uid=?',(source['ff_uid'],)).fetchone()
         if not account:
-            await message.reply_text(
+            result_message=(
                 f"⚠️ UID {source['ff_uid']} is not registered. No report was created.")
-            return True
-        order=c.execute(
-            "SELECT * FROM autolike_orders WHERE ff_uid=? "
-            "AND status IN ('pending','in_progress') ORDER BY id DESC LIMIT 1",
-            (source['ff_uid'],)).fetchone()
-        if not order:
-            await message.reply_text(
-                f"⚠️ No active AutoLike order exists for UID {source['ff_uid']}.")
-            return True
-        target=order['target_likes']
-        progress_likes=min(target,order['manual_likes']+source['likes_given'])
-        remaining=max(target-progress_likes,0)
-        progress=round(progress_likes*100/target,1)
-        player_name=account['player_name'] or source['player_name']
-        region=source['region'] or account['region'] or '—'
-        ff_level=account['ff_level'] or order['ff_level'] or '—'
-        report_template=setting(
-            'like_update_template_active',DEFAULT_LIKE_UPDATE_TEMPLATE)
-        report=render_template(report_template,{
-            'player_name':player_name,
-            'ff_uid':source['ff_uid'],
-            'region':region,
-            'ff_level':str(ff_level),
-            'before_likes':f"{source['before_likes']:,}",
-            'after_likes':f"{source['after_likes']:,}",
-            'likes_given':f"{source['likes_given']:,}",
-            'target_likes':f'{target:,}',
-            'progress':f'{progress:g}',
-            'remaining':f'{remaining:,}',
-        })
-        report_id=uuid.uuid4().hex[:12].upper()
-        c.execute(
-            "UPDATE autolike_orders SET manual_likes=?,status='in_progress' "
-            "WHERE id=? AND status IN ('pending','in_progress')",
-            (progress_likes,order['id']))
-        c.execute(
-            'INSERT INTO order_events(order_id,event_type,details,created_by,created_at) '
-            'VALUES(?,?,?,?,?)',
-            (order['id'],'automatic_like_update',
-             f"Source reported +{source['likes_given']}; progress "
-             f"{progress_likes}/{target}; remaining {remaining}",
-             update.effective_user.id,now()))
-        c.execute(
-            'INSERT INTO like_update_reports('
-            'report_id,order_id,ff_uid,admin_id,user_id,report_text,created_at) '
-            'VALUES(?,?,?,?,?,?,?)',
-            (report_id,order['id'],source['ff_uid'],update.effective_user.id,
-             account['user_id'],report,now()))
+        if not result_message:
+            order=c.execute(
+                "SELECT * FROM autolike_orders WHERE ff_uid=? "
+                "AND status IN ('pending','in_progress') ORDER BY id DESC LIMIT 1",
+                (source['ff_uid'],)).fetchone()
+            if not order or not order['target_likes'] or int(order['target_likes'])<=0:
+                result_message=(
+                    f"⚠️ No active AutoLike order exists for UID {source['ff_uid']}.")
+        if not result_message:
+            update_id=like_update_identifier(update,message)
+            duplicate=c.execute(
+                'SELECT report_id FROM processed_like_updates WHERE update_id=?',
+                (update_id,)).fetchone()
+            if duplicate:
+                result_message=(
+                    f"ℹ️ This Telegram update was already processed "
+                    f"(report {duplicate['report_id']}); progress was not counted again.")
+        if not result_message:
+            target=int(order['target_likes'])
+            previous_delivered=order['manual_likes']
+            total_delivered=min(target,previous_delivered+source['likes_given'])
+            remaining=max(target-total_delivered,0)
+            progress=round(total_delivered*100/target,1)
+            target_completed=total_delivered>=target
+            player_name=account['player_name'] or source['player_name']
+            region=source['region'] or account['region'] or '—'
+            ff_level=account['ff_level'] or order['ff_level'] or '—'
+            report_template=setting(
+                'like_update_template_active',DEFAULT_LIKE_UPDATE_TEMPLATE)
+            report=render_template(report_template,{
+                'player_name':player_name,
+                'ff_uid':source['ff_uid'],
+                'region':region,
+                'ff_level':str(ff_level),
+                'before_likes':f"{source['before_likes']:,}",
+                'after_likes':f"{source['after_likes']:,}",
+                'likes_given':f"{source['likes_given']:,}",
+                'target_likes':f'{target:,}',
+                'progress':f'{progress:g}',
+                'remaining':f'{remaining:,}',
+            })
+            if target_completed:
+                report += '\n\n🎯 TARGET REACHED'
+            report_id=uuid.uuid4().hex[:12].upper()
+            source_chat_id=getattr(message,'chat_id',None)
+            source_message_id=getattr(message,'message_id',None)
+            inserted=c.execute(
+                'INSERT OR IGNORE INTO processed_like_updates('
+                'update_id,source_chat_id,source_message_id,order_id,report_id,processed_at) '
+                'VALUES(?,?,?,?,?,?)',
+                (update_id,source_chat_id,source_message_id,order['id'],report_id,now()))
+            if not inserted.rowcount:
+                previous=c.execute(
+                    'SELECT report_id FROM processed_like_updates WHERE update_id=?',
+                    (update_id,)).fetchone()
+                result_message=(
+                    f"ℹ️ This Telegram update was already processed "
+                    f"(report {previous['report_id']}); progress was not counted again.")
+            else:
+                updated=c.execute(
+                    "UPDATE autolike_orders SET manual_likes=?,status='in_progress' "
+                    "WHERE id=? AND status IN ('pending','in_progress')",
+                    (total_delivered,order['id']))
+                if not updated.rowcount:
+                    c.execute(
+                        'DELETE FROM processed_like_updates WHERE update_id=?',
+                        (update_id,))
+                    result_message='⚠️ The order is no longer active. No progress was recorded.'
+                else:
+                    c.execute(
+                        'INSERT INTO order_events(order_id,event_type,details,created_by,created_at) '
+                        'VALUES(?,?,?,?,?)',
+                        (order['id'],'automatic_like_update',
+                         f"Source reported +{source['likes_given']}; previous "
+                         f"{previous_delivered}/{target}; total {total_delivered}/{target}; "
+                         f"remaining {remaining}; target_completed={int(target_completed)}",
+                         update.effective_user.id,now()))
+                    c.execute(
+                        'INSERT INTO like_update_reports('
+                        'report_id,order_id,ff_uid,admin_id,user_id,report_text,'
+                        'previous_delivered,total_delivered,remaining,progress_percent,'
+                        'target_completed,created_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)',
+                        (report_id,order['id'],source['ff_uid'],
+                         update.effective_user.id,account['user_id'],report,
+                         previous_delivered,total_delivered,remaining,progress,
+                         int(target_completed),now()))
+    if result_message:
+        await message.reply_text(result_message)
+        return True
     keyboard=InlineKeyboardMarkup([
         [InlineKeyboardButton(
             '👤 Send to Customer',
@@ -3716,6 +3946,50 @@ async def handle_like_success_report(update,context):
     return True
 
 
+def claim_like_update_delivery(report_id,destination):
+    with db() as c:
+        row=c.execute(
+            'SELECT * FROM like_update_deliveries '
+            'WHERE report_id=? AND destination=?',(report_id,destination)).fetchone()
+        if row and row['status'] in {'sent','sending','unknown'}:
+            return row['status']
+        if row:
+            updated=c.execute(
+                "UPDATE like_update_deliveries SET status='sending',attempts=attempts+1,"
+                'last_error=NULL,started_at=? WHERE id=? AND status=?',
+                (now(),row['id'],row['status']))
+            if not updated.rowcount:
+                return 'sending'
+        else:
+            inserted=c.execute(
+                "INSERT OR IGNORE INTO like_update_deliveries("
+                "report_id,destination,status,attempts,started_at) "
+                "VALUES(?,?,'sending',1,?)",
+                (report_id,destination,now()))
+            if not inserted.rowcount:
+                concurrent=c.execute(
+                    'SELECT status FROM like_update_deliveries '
+                    'WHERE report_id=? AND destination=?',
+                    (report_id,destination)).fetchone()
+                return concurrent['status'] if concurrent else 'sending'
+    return 'claimed'
+
+
+def finish_like_update_delivery(report_id,destination,status,error=None,message_id=None):
+    with db() as c:
+        c.execute(
+            'UPDATE like_update_deliveries SET status=?,last_error=?,'
+            'delivered_at=?,telegram_message_id=? '
+            "WHERE report_id=? AND destination=? AND status='sending'",
+            (status,error[:500] if error else None,
+             now() if status=='sent' else None,message_id,report_id,destination))
+        if status=='sent':
+            sent_column='customer_sent' if destination=='customer' else 'group_sent'
+            c.execute(
+                f'UPDATE like_update_reports SET {sent_column}=1 WHERE report_id=?',
+                (report_id,))
+
+
 async def deliver_like_update_report(q,context):
     parts=q.data.split(':')
     if len(parts)!=3 or parts[1] not in {'customer','group','both'}:
@@ -3729,38 +4003,41 @@ async def deliver_like_update_report(q,context):
     action=parts[1]
     sent=[]
     failures=[]
+    destinations=[]
     if action in {'customer','both'}:
-        if report['customer_sent']:
-            sent.append('customer already received it')
-        else:
-            try:
-                await context.bot.send_message(report['user_id'],report['report_text'])
-            except TelegramError:
-                log.exception('Could not send like update to customer, report %s',parts[2])
-                failures.append('customer delivery failed')
-            else:
-                with db() as c:
-                    c.execute(
-                        'UPDATE like_update_reports SET customer_sent=1 WHERE report_id=?',
-                        (parts[2],))
-                sent.append('customer notified')
+        destinations.append(('customer',report['user_id']))
     if action in {'group','both'}:
-        if report['group_sent']:
-            sent.append('group already received it')
-        elif not channel_id():
+        destinations.append(('channel',channel_id()))
+    for destination,target in destinations:
+        label='customer' if destination=='customer' else 'channel'
+        if destination=='channel' and not target:
             failures.append('group/channel is not configured')
+            continue
+        claim=claim_like_update_delivery(parts[2],destination)
+        if claim!='claimed':
+            sent.append(
+                f'{label} delivery already {claim}; no duplicate was sent')
+            continue
+        try:
+            delivered=await context.bot.send_message(
+                target,report['report_text'])
+        except TelegramError as exc:
+            log.warning(
+                'Like-update delivery failed for report %s to %s (%s)',
+                parts[2],label,type(exc).__name__)
+            delivery_status='unknown' if isinstance(exc,NetworkError) else 'failed'
+            finish_like_update_delivery(
+                parts[2],destination,delivery_status,
+                f'{type(exc).__name__}: {exc}')
+            failures.append(
+                f'{label} delivery outcome uncertain'
+                if delivery_status=='unknown'
+                else f'{label} delivery failed')
         else:
-            try:
-                await context.bot.send_message(channel_id(),report['report_text'])
-            except TelegramError:
-                log.exception('Could not forward like update to configured channel, report %s',parts[2])
-                failures.append('group delivery failed')
-            else:
-                with db() as c:
-                    c.execute(
-                        'UPDATE like_update_reports SET group_sent=1 WHERE report_id=?',
-                        (parts[2],))
-                sent.append('group notified')
+            finish_like_update_delivery(
+                parts[2],destination,'sent',
+                message_id=getattr(delivered,'message_id',None))
+            sent.append(f'{label} notified')
     result='; '.join(sent+failures) or 'Nothing was sent.'
     await q.answer(
         result[:190],
@@ -4475,6 +4752,7 @@ ADMIN_COMMAND_HANDLERS = {
     'setmessage': set_message, 'senduid': send_uid, 'forwarduid': forward_uid,
     'registrationtemplate': registration_template_menu,
     'likeupdatetemplate': like_update_template_menu,
+    'automaticuidupdate': automatic_uid_update,
     'setchannel': set_channel, 'channelinfo': channel_info, 'testchannel': test_channel,
     'broadcast': broadcast, 'send': send_user, 'stats': stats, 'users': users,
     'tickets': tickets, 'history': history, 'backup': backup, 'forward': forward_channel,
@@ -4496,6 +4774,8 @@ def main():
     app.add_handler(MessageHandler((filters.TEXT|filters.PHOTO|filters.VIDEO|filters.Document.ALL) & ~filters.COMMAND,handle_message))
     app.add_handler(MessageHandler(
         filters.ALL & ~filters.COMMAND,handle_any_admin_broadcast_message),group=1)
+    app.add_handler(MessageHandler(
+        filters.ALL & ~filters.COMMAND,handle_admin_auto_delete),group=2)
     log.info('PHANTOM AUTOLIKE bot starting')
     app.run_polling(allowed_updates=Update.ALL_TYPES)
 
