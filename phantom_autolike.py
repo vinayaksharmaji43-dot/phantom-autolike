@@ -2301,6 +2301,7 @@ ADMIN_PANEL_CATEGORIES = {
         ('🎫 Tickets', 'tickets'),
         ('📜 Broadcast history', 'history'),
         ('💾 Database backup', 'backup'),
+        ('📥 Restore database', 'restoredb'),
         ('🛠️ Command list', 'adminhelp'),
     ),
     'pricing': (
@@ -2328,6 +2329,7 @@ OWNER_PANEL_COMMANDS = (
     ('➕ Add admin', 'addadmin'),
     ('➖ Remove admin', 'removeadmin'),
     ('👑 List admins', 'listadmins'),
+    ('📥 Restore database', 'restoredb'),
 )
 
 ADMIN_PANEL_PROMPTS = {
@@ -2358,6 +2360,7 @@ ADMIN_PANEL_PROMPTS = {
     'allorderinfo': 'Send an AutoLike order ID (AL-123) or a shop order ID (PH-1234ABCD).',
     'setorderstatus': 'Send: ORDER_ID STATUS (PROCESSING, COMPLETED, or CANCELLED).',
     'automaticuidupdate': 'Send a Like Update message with Player, UID, Region, Before Likes, After Likes, and Likes Given.',
+    'restoredb': '📥 Send or upload the SQLite backup file (.db) now to restore all data, or reply to an existing .db file.',
 }
 
 ADMIN_PANEL_DIRECT_COMMANDS = {
@@ -2404,7 +2407,7 @@ def admin_button_style(command):
     if command in {
             'registeruid','setautolike','completeautolike','addadmin',
             'testchannel','setprice','setupi','setscanner','addpackage',
-            'setlikeprice'}:
+            'setlikeprice','restoredb'}:
         return KeyboardButtonStyle.SUCCESS
     return KeyboardButtonStyle.PRIMARY
 
@@ -2665,6 +2668,9 @@ async def handle_admin_panel_callback(q, context):
         return
     if command in ('addadmin','removeadmin','listadmins') and not is_owner(q.from_user.id):
         await edit_admin_panel(context,'⛔ Only the original owner can manage administrators.')
+        return
+    if command == 'restoredb' and not is_owner(q.from_user.id):
+        await edit_admin_panel(context,'⛔ Only the owner can restore the database.')
         return
     if command == 'forward':
         context.user_data['awaiting_forward'] = True
@@ -5241,9 +5247,11 @@ async def backup(update, context):
 async def restore_database(update,context):
     message=update.effective_message
     reply=getattr(message,'reply_to_message',None)
-    doc=getattr(reply,'document',None) if reply else None
+    doc=getattr(message,'document',None)
+    if not doc and reply:
+        doc=getattr(reply,'document',None)
     if not doc or not str(doc.file_name or '').lower().endswith(('.db','.sqlite')):
-        return await message.reply_text('Reply to a SQLite backup file (.db) with /restoredb to restore the database.')
+        return await message.reply_text('Reply to a SQLite backup file (.db) with /restoredb, or upload/send the .db file directly.')
     try:
         tg_file=await doc.get_file()
         backup_bytes=await tg_file.download_as_bytearray()
