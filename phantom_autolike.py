@@ -141,6 +141,7 @@ def init_db():
         CREATE TABLE IF NOT EXISTS scheduled_messages(id INTEGER PRIMARY KEY AUTOINCREMENT, target TEXT NOT NULL, content TEXT NOT NULL, send_at TEXT NOT NULL, status TEXT NOT NULL DEFAULT 'pending', created_by INTEGER NOT NULL, created_at TEXT NOT NULL, sent_at TEXT, error TEXT);
         CREATE TABLE IF NOT EXISTS ff_accounts(ff_uid TEXT PRIMARY KEY, user_id INTEGER NOT NULL, player_name TEXT, created_at TEXT, region TEXT, ff_level INTEGER);
         CREATE TABLE IF NOT EXISTS emoji_packs(id INTEGER PRIMARY KEY AUTOINCREMENT, pack_link TEXT UNIQUE, pack_name TEXT, emoji_map TEXT, added_at TEXT);
+        CREATE TABLE IF NOT EXISTS saved_emojis(custom_emoji_id TEXT PRIMARY KEY, emoji_char TEXT NOT NULL, added_at TEXT NOT NULL);
         CREATE TABLE IF NOT EXISTS message_templates(id INTEGER PRIMARY KEY CHECK(id=1), content TEXT, entities TEXT, media_type TEXT, media_id TEXT, updated_at TEXT);
         CREATE TABLE IF NOT EXISTS autolike_orders(id INTEGER PRIMARY KEY AUTOINCREMENT, ff_uid TEXT, user_id INTEGER, player_name TEXT, target_likes INTEGER, manual_likes INTEGER NOT NULL DEFAULT 0, status TEXT DEFAULT 'pending', created_at TEXT, payment_status TEXT NOT NULL DEFAULT 'not_required', region TEXT, ff_level INTEGER);
         CREATE TABLE IF NOT EXISTS order_events(id INTEGER PRIMARY KEY AUTOINCREMENT, order_id INTEGER NOT NULL, event_type TEXT NOT NULL, details TEXT NOT NULL, created_by INTEGER NOT NULL, created_at TEXT NOT NULL);
@@ -393,7 +394,7 @@ class AdminPanelMessageProxy:
                     'awaiting_broadcast_target','awaiting_broadcast_message',
                     'awaiting_payment_qr_upload','registration_wizard',
                     'registration_wizard_step','awaiting_managed_template',
-                    'awaiting_like_success_report')):
+                    'awaiting_like_success_report','awaiting_emoji_pack_forward')):
                 kwargs['reply_markup']=admin_cancel_keyboard()
             else:
                 kwargs['reply_markup']=admin_result_keyboard(self._context)
@@ -1917,7 +1918,13 @@ async def create_ticket_message(update, context):
                 notified=True
             except Exception as e:
                 log.exception('Ticket notify failed for admin %s: %s',admin_id,e)
-        if notified: await m.reply_text(f'✅ Your support message was sent. Ticket: {tid}')
+        if notified:
+            reply_text = f'✅ Your support message was sent. Ticket: {tid}'
+            c_text, c_ents = await chat_automation_apply_emojis(reply_text)
+            if c_ents:
+                await m.reply_text(c_text, entities=c_ents)
+            else:
+                await m.reply_text(c_text)
         else: await m.reply_text('Your ticket was saved, but admin notification failed.')
 
 
@@ -2006,6 +2013,33 @@ async def handle_message(update, context):
         await handle_customer_payment_proof(update,context)
         return
     if is_admin(user.id):
+        if context.user_data.get('awaiting_emoji_pack_forward'):
+            extracted = extract_custom_emojis_from_message(m)
+            if not extracted:
+                await m.reply_text(
+                    '⚠️ No custom/premium emojis found in that message.\n'
+                    'Please forward a message containing Telegram Premium custom emojis, or tap Done below.',
+                    reply_markup=InlineKeyboardMarkup([
+                        [InlineKeyboardButton('✅ Done', callback_data='admin:emoji_pack:done', style=KeyboardButtonStyle.SUCCESS)],
+                        [InlineKeyboardButton('⬅️ Back to Automation', callback_data='admin:category:automation', style=KeyboardButtonStyle.PRIMARY)],
+                    ])
+                )
+                return
+            added_count, total = save_custom_emojis_to_pack(extracted)
+            skipped = len(extracted) - added_count
+            await m.reply_text(
+                f'💎 *Emoji Pack Updated!*\n'
+                f'• Added from this message: *{added_count}* new emoji(s)\n'
+                f'• Duplicates skipped: *{skipped}*\n'
+                f'• Total emojis in pack: *{total}*\n\n'
+                'Forward another message to add more, or tap *✅ Done* to finish.',
+                parse_mode=ParseMode.MARKDOWN,
+                reply_markup=InlineKeyboardMarkup([
+                    [InlineKeyboardButton('✅ Done', callback_data='admin:emoji_pack:done', style=KeyboardButtonStyle.SUCCESS)],
+                    [InlineKeyboardButton('⬅️ Back to Automation', callback_data='admin:category:automation', style=KeyboardButtonStyle.PRIMARY)],
+                ])
+            )
+            return
         if 'registration_wizard' in context.user_data:
             await handle_registration_wizard_message(update,context)
             return
@@ -2191,6 +2225,7 @@ def admin_help_text():
         'registrationtemplate': '— Manage the registration activation template.',
         'likeupdatetemplate': '— Manage the automatic like-update report template.',
         'automaticuidupdate': '— Start the guided Like Update report workflow.',
+        'saveemojipack': '— Forward messages with Premium Emojis to save to the persistent Emoji Pack.',
         'senduid': 'FF_UID — Send the saved template to the registered owner.',
         'forwarduid': 'FF_UID — Send the template to the owner and forward that exact message to the channel.',
         'send': 'USER_TG_ID MESSAGE — Send a direct message.',
@@ -2322,6 +2357,7 @@ ADMIN_PANEL_CATEGORIES = {
     ),
     'automation': (
         ('⚡ Automatic UID Update', 'automaticuidupdate'),
+        ('💎 Save Emoji Pack', 'saveemojipack'),
     ),
 }
 
@@ -2361,6 +2397,7 @@ ADMIN_PANEL_PROMPTS = {
     'setorderstatus': 'Send: ORDER_ID STATUS (PROCESSING, COMPLETED, or CANCELLED).',
     'automaticuidupdate': 'Send a Like Update message with Player, UID, Region, Before Likes, After Likes, and Likes Given.',
     'restoredb': '📥 Send or upload the SQLite backup file (.db) now to restore all data, or reply to an existing .db file.',
+    'saveemojipack': '💎 Forward a Telegram message containing Premium Emojis to save to the Emoji Pack, or tap Done.',
 }
 
 ADMIN_PANEL_DIRECT_COMMANDS = {
@@ -2407,7 +2444,7 @@ def admin_button_style(command):
     if command in {
             'registeruid','setautolike','completeautolike','addadmin',
             'testchannel','setprice','setupi','setscanner','addpackage',
-            'setlikeprice','restoredb'}:
+            'setlikeprice','restoredb','saveemojipack'}:
         return KeyboardButtonStyle.SUCCESS
     return KeyboardButtonStyle.PRIMARY
 
@@ -2444,6 +2481,10 @@ def automation_settings_keyboard():
             callback_data='admin:cmd:automaticuidupdate',
             style=KeyboardButtonStyle.SUCCESS)],
         [InlineKeyboardButton(
+            '💎 Save Emoji Pack',
+            callback_data='admin:cmd:saveemojipack',
+            style=KeyboardButtonStyle.SUCCESS)],
+        [InlineKeyboardButton(
             f'🔄 Automatic UID Update Command: {"ON" if auto_updates else "OFF"}',
             callback_data='admin:automation:toggle:autodetect',
             style=KeyboardButtonStyle.SUCCESS if auto_updates else KeyboardButtonStyle.DANGER)],
@@ -2458,10 +2499,14 @@ def automation_settings_keyboard():
 def automation_settings_text():
     auto_updates='ON' if command_enabled('automatic_uid_update') else 'OFF'
     auto_delete='ON' if setting_enabled('admin_auto_delete') else 'OFF'
+    emoji_count=get_saved_emoji_pack_count()
     return (
         '⚙️ AUTOMATION & DELIVERY\n\n'
         f'Automatic UID Update command/detection: {auto_updates}\n'
-        f'Admin-message auto-delete: {auto_delete}\n\n'
+        f'Admin-message auto-delete: {auto_delete}\n'
+        f'💎 Saved Emoji Pack: {emoji_count} premium emoji(s)\n\n'
+        '• Tap "💎 Save Emoji Pack" to forward messages and store custom emojis.\n'
+        '• Chat Automation automatically uses these saved emojis in automatic replies.\n\n'
         'Auto-delete applies only to processed, non-command admin messages. '
         'Bot previews, replies, and messages needed to finish an admin workflow are kept.')
 
@@ -2581,7 +2626,8 @@ def clear_admin_flow(context):
             'awaiting_payment_qr_upload','registration_wizard',
             'registration_wizard_step','registration_wizard_editing',
             'awaiting_managed_template','managed_template_draft',
-            'managed_template_draft_type','awaiting_like_success_report'):
+            'managed_template_draft_type','awaiting_like_success_report',
+            'awaiting_emoji_pack_forward'):
         context.user_data.pop(key,None)
 
 
@@ -2658,6 +2704,28 @@ async def handle_admin_panel_callback(q, context):
     if action.startswith('orders:'):
         await handle_all_orders_callback(action,q,context)
         return
+    if action == 'emoji_pack:done':
+        context.user_data.pop('awaiting_emoji_pack_forward', None)
+        total = get_saved_emoji_pack_count()
+        text = (
+            '✅ *Emoji Pack Saved Successfully!*\n\n'
+            f'💎 Total Premium Emojis stored: *{total}*\n\n'
+            'These emojis will now be used automatically by Chat Automation when sending automatic replies.'
+        )
+        if context.user_data.get('admin_panel_message_id'):
+            await edit_admin_panel(
+                context,
+                text,
+                parse_mode=ParseMode.MARKDOWN,
+                reply_markup=InlineKeyboardMarkup([
+                    [InlineKeyboardButton('💎 Add more emojis', callback_data='admin:cmd:saveemojipack', style=KeyboardButtonStyle.SUCCESS)],
+                    [InlineKeyboardButton('⚙️ Automation menu', callback_data='admin:category:automation', style=KeyboardButtonStyle.PRIMARY)],
+                    [InlineKeyboardButton('⬅️ Main menu', callback_data='admin:menu', style=KeyboardButtonStyle.PRIMARY)],
+                ])
+            )
+        else:
+            await q.message.reply_text(text, parse_mode=ParseMode.MARKDOWN)
+        return
     if not action.startswith('cmd:'):
         await edit_admin_panel(context,'Unknown admin panel action.')
         return
@@ -2684,6 +2752,27 @@ async def handle_admin_panel_callback(q, context):
             context,
             'Choose who should receive the next message:',
             reply_markup=broadcast_target_keyboard())
+    elif command == 'saveemojipack':
+        context.user_data['awaiting_emoji_pack_forward'] = True
+        total = get_saved_emoji_pack_count()
+        text = (
+            '💎 *SAVE EMOJI PACK*\n\n'
+            'Please forward any Telegram message containing Premium / Custom Emojis here (or send messages with custom emojis).\n\n'
+            f'• Current saved emojis: *{total}*\n'
+            '• You can forward multiple messages in a row.\n'
+            '• Duplicates will be skipped automatically.\n'
+            '• Previously saved emojis will never be deleted.\n\n'
+            'Tap *✅ Done* below when you are finished.'
+        )
+        await edit_admin_panel(
+            context,
+            text,
+            parse_mode=ParseMode.MARKDOWN,
+            reply_markup=InlineKeyboardMarkup([
+                [InlineKeyboardButton('✅ Done', callback_data='admin:emoji_pack:done', style=KeyboardButtonStyle.SUCCESS)],
+                [InlineKeyboardButton('⬅️ Back to Automation', callback_data='admin:category:automation', style=KeyboardButtonStyle.PRIMARY)],
+            ])
+        )
     elif command in ADMIN_PANEL_DIRECT_COMMANDS:
         panel_message=AdminPanelMessageProxy(context,q.message)
         panel_update = SimpleNamespace(
@@ -4707,6 +4796,118 @@ def restore_template_entities(raw_entities):
         entities.append(MessageEntity(**kwargs))
     return entities
 
+
+def get_saved_emoji_pack_count():
+    try:
+        with db() as c:
+            row = c.execute('SELECT COUNT(*) FROM saved_emojis').fetchone()
+            return row[0] if row else 0
+    except Exception:
+        return 0
+
+
+def save_custom_emojis_to_pack(extracted_dict):
+    """
+    extracted_dict: {custom_emoji_id_str: emoji_char}
+    Saves to saved_emojis table, skipping duplicates.
+    Also syncs to emoji_packs for global compatibility.
+    Returns (added_count, total_count).
+    """
+    added = 0
+    with db() as c:
+        for emoji_id, char in extracted_dict.items():
+            cur = c.execute(
+                'INSERT OR IGNORE INTO saved_emojis(custom_emoji_id, emoji_char, added_at) VALUES(?,?,?)',
+                (str(emoji_id), char, now())
+            )
+            if cur.rowcount > 0:
+                added += 1
+        total = c.execute('SELECT COUNT(*) FROM saved_emojis').fetchone()[0]
+
+        all_rows = c.execute('SELECT emoji_char, custom_emoji_id FROM saved_emojis').fetchall()
+        full_map = {r['emoji_char']: r['custom_emoji_id'] for r in all_rows}
+        import json
+        c.execute(
+            'INSERT INTO emoji_packs(pack_link, pack_name, emoji_map, added_at) VALUES(?,?,?,?) '
+            'ON CONFLICT(pack_link) DO UPDATE SET emoji_map=excluded.emoji_map, added_at=excluded.added_at',
+            ('saved_emoji_pack', 'Saved Premium Emojis', json.dumps(full_map, ensure_ascii=False), now())
+        )
+    return added, total
+
+
+def extract_custom_emojis_from_message(m):
+    """
+    Extracts all Telegram custom emojis from message text, caption, or stickers.
+    Returns: dict of {custom_emoji_id: emoji_char}
+    """
+    extracted = {}
+    text = m.text or m.caption or ''
+    entities = list(m.entities or ()) + list(m.caption_entities or ())
+    if text and entities:
+        encoded = text.encode('utf-16-le')
+        for e in entities:
+            e_type = getattr(e, 'type', None)
+            if (e_type == MessageEntity.CUSTOM_EMOJI or e_type == 'custom_emoji') and getattr(e, 'custom_emoji_id', None):
+                start = e.offset * 2
+                end = (e.offset + e.length) * 2
+                char = encoded[start:end].decode('utf-16-le', errors='ignore')
+                extracted[str(e.custom_emoji_id)] = char or '✨'
+    if getattr(m, 'sticker', None) and getattr(m.sticker, 'custom_emoji_id', None):
+        extracted[str(m.sticker.custom_emoji_id)] = m.sticker.emoji or '✨'
+
+    return extracted
+
+
+async def chat_automation_apply_emojis(content, preserved_entities=()):
+    """
+    Chat Automation Integration:
+    - Accesses the saved Emoji Pack.
+    - Selects suitable Premium Emojis from the pack.
+    - Inserts those emojis into the configured automatic reply message.
+    - Preserves Telegram custom emoji IDs and entities.
+    - Supports normal Unicode emojis too.
+    - Do not use random or unrelated emojis.
+    - If no suitable premium emoji exists, uses the normal emoji or configured fallback.
+    """
+    if not content:
+        return content, list(preserved_entities or ())
+    return await custom_emoji_entities(content, preserved_entities=preserved_entities)
+
+
+async def send_chat_automation_reply(bot, chat_id, text, **kwargs):
+    """
+    Dedicated helper for Chat Automation automatic replies with saved emoji pack integration.
+    """
+    base_ents = kwargs.pop('entities', None) or kwargs.pop('caption_entities', None) or ()
+    text, entities = await chat_automation_apply_emojis(text, preserved_entities=base_ents)
+    if entities:
+        kwargs['entities'] = entities
+    return await bot.send_message(chat_id, text, **kwargs)
+
+
+@admin_only
+async def save_emoji_pack_command(update, context):
+    context.user_data['awaiting_emoji_pack_forward'] = True
+    total = get_saved_emoji_pack_count()
+    text = (
+        '💎 *SAVE EMOJI PACK*\n\n'
+        'Please forward any Telegram message containing Premium / Custom Emojis here (or send messages with custom emojis).\n\n'
+        f'• Current saved emojis: *{total}*\n'
+        '• You can forward multiple messages in a row.\n'
+        '• Duplicates will be skipped automatically.\n'
+        '• Previously saved emojis will never be deleted.\n\n'
+        'Tap *✅ Done* below when you are finished.'
+    )
+    await update.effective_message.reply_text(
+        text,
+        parse_mode=ParseMode.MARKDOWN,
+        reply_markup=InlineKeyboardMarkup([
+            [InlineKeyboardButton('✅ Done', callback_data='admin:emoji_pack:done', style=KeyboardButtonStyle.SUCCESS)],
+            [InlineKeyboardButton('⬅️ Main menu', callback_data='admin:menu', style=KeyboardButtonStyle.PRIMARY)],
+        ])
+    )
+
+
 @admin_only
 async def send_uid(update,context):
     if len(context.args)!=1: return await update.message.reply_text('Usage: /senduid FF_UID')
@@ -5308,7 +5509,7 @@ ADMIN_COMMAND_HANDLERS = {
     'setmessage': set_message, 'senduid': send_uid, 'forwarduid': forward_uid,
     'registrationtemplate': registration_template_menu,
     'likeupdatetemplate': like_update_template_menu,
-    'automaticuidupdate': automatic_uid_update,
+    'automaticuidupdate': automatic_uid_update, 'saveemojipack': save_emoji_pack_command,
     'setchannel': set_channel, 'channelinfo': channel_info, 'testchannel': test_channel,
     'broadcast': broadcast, 'send': send_user, 'stats': stats, 'users': users,
     'tickets': tickets, 'history': history, 'backup': backup, 'restoredb': restore_database, 'restore': restore_database, 'forward': forward_channel,
