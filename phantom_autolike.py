@@ -2,7 +2,7 @@
 Admin-managed FF UID routing, premium emoji message templates, channel publishing,
 support tickets, subscriptions, broadcasts, history and database backup.
 """
-import os, re, sqlite3, logging, datetime, uuid, asyncio, unicodedata, html, io, zipfile
+import os, re, sqlite3, logging, datetime, uuid, asyncio, unicodedata, html, io, zipfile, json
 from functools import wraps
 from contextlib import contextmanager
 from pathlib import Path
@@ -257,16 +257,110 @@ def init_db():
             c.execute(
                 'INSERT OR IGNORE INTO admin_users(user_id,added_by,added_at) VALUES(?,?,?)',
                 (user_id, ADMIN_ID or user_id, now()))
+        # Restore any persisted settings from backup file
+        backup_settings = load_settings_from_backup()
+        for b_key, b_val in backup_settings.items():
+            if b_val:
+                c.execute("INSERT OR IGNORE INTO settings(key,value) VALUES(?,?)", (b_key, str(b_val)))
+
+        # Sync critical environment variables into settings table
+        env_upi = os.getenv('UPI_ID', '').strip() or os.getenv('DEFAULT_UPI_ID', '').strip()
+        if env_upi:
+            c.execute("INSERT INTO settings(key,value) VALUES('upi_id',?) ON CONFLICT(key) DO UPDATE SET value=excluded.value WHERE value IS NULL OR value=''", (env_upi,))
+
+        env_qr = os.getenv('PAYMENT_QR_FILE_ID', '').strip() or os.getenv('QR_FILE_ID', '').strip()
+        if env_qr:
+            c.execute("INSERT INTO settings(key,value) VALUES('payment_qr_file_id',?) ON CONFLICT(key) DO UPDATE SET value=excluded.value WHERE value IS NULL OR value=''", (env_qr,))
+
+        env_notify_chat = os.getenv('ORDER_NOTIFY_CHAT_ID', '').strip()
+        if env_notify_chat:
+            c.execute("INSERT INTO settings(key,value) VALUES('order_notify_chat_id',?) ON CONFLICT(key) DO UPDATE SET value=excluded.value WHERE value IS NULL OR value=''", (env_notify_chat,))
+
+        env_notify_token = os.getenv('ORDER_NOTIFY_BOT_TOKEN', '').strip()
+        if env_notify_token:
+            c.execute("INSERT INTO settings(key,value) VALUES('order_notify_bot_token',?) ON CONFLICT(key) DO UPDATE SET value=excluded.value WHERE value IS NULL OR value=''", (env_notify_token,))
+
         c.execute("UPDATE scheduled_messages SET status='failed', error='Bot restarted before send completed' WHERE status='sending'")
         DB_ADMIN_IDS.clear()
         DB_ADMIN_IDS.update(row['user_id'] for row in c.execute('SELECT user_id FROM admin_users'))
         DB_ADMIN_IDS.update(all_config_admins)
 
 
+def get_settings_backup_paths():
+    paths = []
+    # 1. Project directory
+    paths.append(os.path.join(os.path.dirname(os.path.abspath(__file__)), 'persistent_settings.json'))
+    # 2. Database directory
+    try:
+        db_dir = os.path.dirname(os.path.abspath(DB_NAME))
+        if db_dir and os.path.isdir(db_dir):
+            p = os.path.join(db_dir, 'persistent_settings.json')
+            if p not in paths:
+                paths.append(p)
+    except Exception:
+        pass
+    return paths
+
+
+def save_setting_to_backup(key, value):
+    for p in get_settings_backup_paths():
+        data = {}
+        if os.path.exists(p):
+            try:
+                with open(p, 'r', encoding='utf-8') as f:
+                    content = f.read().strip()
+                    if content:
+                        data = json.loads(content)
+            except Exception:
+                data = {}
+        data[key] = str(value)
+        try:
+            parent = os.path.dirname(os.path.abspath(p))
+            if parent and not os.path.exists(parent):
+                os.makedirs(parent, exist_ok=True)
+            with open(p, 'w', encoding='utf-8') as f:
+                json.dump(data, f, indent=2)
+        except Exception as e:
+            log.warning("Could not backup setting %s to %s: %s", key, p, e)
+
+
+def load_settings_from_backup():
+    merged = {}
+    for p in get_settings_backup_paths():
+        if os.path.exists(p):
+            try:
+                with open(p, 'r', encoding='utf-8') as f:
+                    content = f.read().strip()
+                    if content:
+                        d = json.loads(content)
+                        if isinstance(d, dict):
+                            merged.update(d)
+            except Exception:
+                pass
+    return merged
+
+
 def setting(key, default=''):
-    with db() as c:
-        r = c.execute('SELECT value FROM settings WHERE key=?', (key,)).fetchone()
-    return r['value'] if r else default
+    try:
+        with db() as c:
+            r = c.execute('SELECT value FROM settings WHERE key=?', (key,)).fetchone()
+            if r and r['value'] is not None and str(r['value']).strip():
+                return str(r['value'])
+    except Exception:
+        pass
+
+    # 1. Check environment variable (e.g. UPI_ID, PAYMENT_QR_FILE_ID, CHANNEL_ID)
+    env_key = key.upper()
+    val = os.getenv(env_key) or os.getenv(f"DEFAULT_{env_key}")
+    if val is not None and str(val).strip():
+        return str(val).strip()
+
+    # 2. Check persistent backup file
+    backup = load_settings_from_backup()
+    if key in backup and backup[key] is not None and str(backup[key]).strip():
+        return str(backup[key]).strip()
+
+    return default
 
 
 def payment_qr_file_id_from_message(message):
@@ -284,7 +378,9 @@ def payment_qr_file_id_from_message(message):
 
 
 def set_setting(key, value):
-    with db() as c: c.execute('INSERT INTO settings(key,value) VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value', (key, str(value)))
+    with db() as c:
+        c.execute('INSERT INTO settings(key,value) VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value', (key, str(value)))
+    save_setting_to_backup(key, str(value))
 
 
 def setting_enabled(key, default=False):
@@ -1080,8 +1176,12 @@ async def confirm_shop_order(q,context):
                     "SELECT key,value FROM settings WHERE key IN ('upi_id','payment_qr_file_id')"
                 ).fetchall()
                 payment_settings={row['key']:row['value'] for row in configured}
-                upi_id=payment_settings.get('upi_id','').strip()
-                qr_file_id=payment_settings.get('payment_qr_file_id','').strip()
+                upi_id=payment_settings.get('upi_id','').strip() or setting('upi_id').strip()
+                qr_file_id=payment_settings.get('payment_qr_file_id','').strip() or setting('payment_qr_file_id').strip()
+                if upi_id and not payment_settings.get('upi_id'):
+                    c.execute("INSERT OR REPLACE INTO settings(key,value) VALUES('upi_id', ?)", (upi_id,))
+                if qr_file_id and not payment_settings.get('payment_qr_file_id'):
+                    c.execute("INSERT OR REPLACE INTO settings(key,value) VALUES('payment_qr_file_id', ?)", (qr_file_id,))
                 if not upi_id:
                     payment_setup_missing=True
                 else:
@@ -4844,33 +4944,48 @@ async def setupi(update,context):
     if (
         len(upi_id)>127
         or not re.fullmatch(
-            r'[A-Za-z0-9][A-Za-z0-9._-]{0,62}@[A-Za-z][A-Za-z0-9.-]{1,62}',
+            r'[A-Za-z0-9][A-Za-z0-9._-]{0,62}@[A-Za-z0-9][A-Za-z0-9.-]{1,62}',
             upi_id)
     ):
         return await update.message.reply_text(
             'Invalid UPI ID. Use a valid handle such as phantom@upi.')
     set_setting('upi_id',upi_id)
     await update.message.reply_text(
-        f'✅ UPI ID saved: <code>{html.escape(upi_id)}</code>\n\n'
-        'Future checkouts will show this UPI ID (with one-tap copy button) and automatically display the payment QR code.',
+        f'✅ <b>UPI ID saved:</b> <code>{html.escape(upi_id)}</code>\n\n'
+        'Future checkouts will show this UPI ID (with one-tap copy button) and automatically display the payment QR code.\n\n'
+        '💡 <b>Permanent Railway Persistence:</b>\n'
+        'This UPI ID is saved in database and persistent backup. To make it 100% permanent across all Railway redeploys, '
+        'you can also set it in <b>Railway Dashboard → Variables</b>:\n'
+        f'<code>UPI_ID = {html.escape(upi_id)}</code>',
         parse_mode=ParseMode.HTML)
 
 
 @admin_only
 async def showupi(update,context):
     upi_id=setting('upi_id').strip()
+    source = "Database"
+    env_upi = os.getenv('UPI_ID', '').strip() or os.getenv('DEFAULT_UPI_ID', '').strip()
+    if env_upi and env_upi == upi_id:
+        source = "Railway Variables / Environment"
+    elif os.path.exists(os.path.join(os.path.dirname(os.path.abspath(__file__)), 'persistent_settings.json')):
+        source = "Database & Persistent Backup"
     if upi_id:
         await update.message.reply_text(
-            f'🏦 <b>Configured UPI ID:</b> <code>{html.escape(upi_id)}</code>\n<i>(Tap to copy)</i>',
+            f'🏦 <b>Configured UPI ID:</b> <code>{html.escape(upi_id)}</code>\n'
+            f'<i>(Source: {source} · Tap to copy)</i>',
             parse_mode=ParseMode.HTML)
     else:
-        await update.message.reply_text('No UPI ID is configured. Use /setupi UPI_ID to configure one.')
+        await update.message.reply_text(
+            'No UPI ID is configured.\n'
+            'Use <code>/setupi UPI_ID</code> in bot OR set <code>UPI_ID=your_id@upi</code> in Railway Variables.',
+            parse_mode=ParseMode.HTML)
 
 
 @admin_only
 async def removeupi(update,context):
     with db() as c:
         cur=c.execute("DELETE FROM settings WHERE key='upi_id'")
+    save_setting_to_backup('upi_id', '')
     await update.message.reply_text(
         '✅ UPI ID removed. New orders cannot check out until one is configured.'
         if cur.rowcount else 'No UPI ID is configured.')
@@ -4934,6 +5049,7 @@ async def showscanner(update,context):
 async def removescanner(update,context):
     with db() as c:
         cur=c.execute("DELETE FROM settings WHERE key='payment_qr_file_id'")
+    save_setting_to_backup('payment_qr_file_id', '')
     await update.message.reply_text(
         '✅ Payment QR removed. New orders cannot check out until a QR is configured; '
         'existing orders keep their saved QR.'

@@ -28,6 +28,21 @@ class TestOrderSystem(unittest.TestCase):
         bot.set_setting('order_notify_enabled', '1')
         self.assertTrue(bot.order_notify_enabled())
 
+    def test_upi_environment_and_backup_fallback(self):
+        # When DB has no setting, fallback to env var
+        with bot.db() as c:
+            c.execute("DELETE FROM settings WHERE key='temp_custom_key'")
+        with patch.dict(os.environ, {'TEMP_CUSTOM_KEY': 'env_recovered_value'}):
+            self.assertEqual(bot.setting('temp_custom_key'), 'env_recovered_value')
+
+        # Test persistence backup save and load
+        bot.save_setting_to_backup('temp_backup_key', 'backup_val_123')
+        backup = bot.load_settings_from_backup()
+        self.assertEqual(backup.get('temp_backup_key'), 'backup_val_123')
+        with bot.db() as c:
+            c.execute("DELETE FROM settings WHERE key='temp_backup_key'")
+        self.assertEqual(bot.setting('temp_backup_key'), 'backup_val_123')
+
     def test_status_normalization(self):
         self.assertEqual(bot.normalize_order_status('new'), 'new')
         self.assertEqual(bot.normalize_order_status('pending'), 'new')
