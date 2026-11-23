@@ -221,6 +221,20 @@ class TestAsyncOrderFlows(unittest.IsolatedAsyncioTestCase):
         self.assertIn("<b>3.</b>", closed_text)
         self.assertNotIn("ORDER DETAILS: AL-2", closed_text)
 
+    async def test_bot_menu_commands_configuration(self):
+        mock_bot = SimpleNamespace(
+            set_my_commands=AsyncMock()
+        )
+        application = SimpleNamespace(
+            bot_data={},
+            bot=mock_bot
+        )
+        await bot.post_init(application)
+        mock_bot.set_my_commands.assert_called_once()
+        commands = mock_bot.set_my_commands.call_args[0][0]
+        cmd_tuples = [(c.command, c.description) for c in commands]
+        self.assertEqual(cmd_tuples, [('start', 'Start'), ('buy', 'Buy AutoLike')])
+
 
 if __name__ == '__main__':
     unittest.main()

@@ -9,7 +9,7 @@ from pathlib import Path
 from types import SimpleNamespace
 from urllib.parse import urlencode, quote_plus
 from dotenv import load_dotenv
-from telegram import Update, User, InlineKeyboardButton, InlineKeyboardMarkup, MessageEntity, InputFile
+from telegram import Update, User, InlineKeyboardButton, InlineKeyboardMarkup, MessageEntity, InputFile, BotCommand
 try:
     from telegram import CopyTextButton
 except ImportError:
@@ -6087,6 +6087,13 @@ async def post_init(application):
         scheduled_message_loop(application))
     application.bot_data['custom_notify_bot_task']=asyncio.create_task(
         custom_notify_bot_loop(application))
+    try:
+        await application.bot.set_my_commands([
+            BotCommand('start', 'Start'),
+            BotCommand('buy', 'Buy AutoLike'),
+        ])
+    except Exception as e:
+        log.warning('Could not set bot menu commands: %s', e)
 
 
 async def post_stop(application):
