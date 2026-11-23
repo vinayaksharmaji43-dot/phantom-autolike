@@ -42,20 +42,40 @@ DB_ADMIN_IDS = set()
 
 
 def resolve_database_path():
-    db_env = os.getenv('DB_NAME', '').strip()
-    if db_env:
-        return db_env
-    if os.path.exists('phantom_bot.db'):
-        return 'phantom_bot.db'
-    for candidate in [
+    candidates = [
         os.getenv('RAILWAY_VOLUME_MOUNT_PATH', '').strip(),
         os.getenv('PERSISTENT_DATA_DIR', '').strip(),
         os.getenv('DATA_DIR', '').strip(),
         '/data',
-    ]:
+        '/mnt/data',
+    ]
+    persistent_dir = None
+    for candidate in candidates:
         if candidate and os.path.isdir(candidate):
-            return os.path.join(candidate, 'phantom_bot.db')
-    return 'phantom_bot.db'
+            persistent_dir = candidate
+            break
+
+    db_env = os.getenv('DB_NAME', '').strip()
+    if db_env:
+        if os.path.isabs(db_env):
+            target_path = db_env
+        elif persistent_dir:
+            target_path = os.path.join(persistent_dir, os.path.basename(db_env))
+        else:
+            target_path = db_env
+    elif persistent_dir:
+        target_path = os.path.join(persistent_dir, 'phantom_bot.db')
+    else:
+        target_path = 'phantom_bot.db'
+
+    try:
+        parent = os.path.dirname(os.path.abspath(target_path))
+        if parent and not os.path.exists(parent):
+            os.makedirs(parent, exist_ok=True)
+    except Exception:
+        pass
+
+    return target_path
 
 
 DB_NAME = resolve_database_path()
