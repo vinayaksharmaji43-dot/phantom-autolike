@@ -196,11 +196,15 @@ class TestAsyncOrderFlows(unittest.IsolatedAsyncioTestCase):
         self.assertIn("<b>2.</b>", sent_text)
         self.assertIn("<b>3.</b>", sent_text)
 
-        # View WITH selection of AL-2
+        orders = bot.all_order_rows('all')
+        self.assertTrue(len(orders) >= 3)
+        target_ref = orders[0]['ref']
+
+        # View WITH selection of the first order on page 0
         mock_message.reply_text.reset_mock()
         context.user_data['admin_panel_message_id'] = 456
         context.user_data['admin_panel_chat_id'] = 123
-        await bot.show_all_orders(mock_message, context, status_filter='all', page=0, selected_ref='AL-2')
+        await bot.show_all_orders(mock_message, context, status_filter='all', page=0, selected_ref=target_ref)
         edited_text = context.bot.edit_message_text.call_args[1]['text']
         
         # Verify that ALL orders 1, 2, 3 remain visible in the list!
@@ -209,7 +213,7 @@ class TestAsyncOrderFlows(unittest.IsolatedAsyncioTestCase):
         self.assertIn("<b>3.</b>", edited_text)
         self.assertIn("[OPEN]", edited_text)
         # And the details section is shown below
-        self.assertIn("ORDER DETAILS: AL-2", edited_text)
+        self.assertIn(f"ORDER DETAILS: {target_ref}", edited_text)
         self.assertIn("Free Fire UID:", edited_text)
 
         # Close details
@@ -219,7 +223,7 @@ class TestAsyncOrderFlows(unittest.IsolatedAsyncioTestCase):
         self.assertIn("<b>1.</b>", closed_text)
         self.assertIn("<b>2.</b>", closed_text)
         self.assertIn("<b>3.</b>", closed_text)
-        self.assertNotIn("ORDER DETAILS: AL-2", closed_text)
+        self.assertNotIn(f"ORDER DETAILS: {target_ref}", closed_text)
 
     async def test_bot_menu_commands_configuration(self):
         mock_bot = SimpleNamespace(
@@ -234,6 +238,59 @@ class TestAsyncOrderFlows(unittest.IsolatedAsyncioTestCase):
         commands = mock_bot.set_my_commands.call_args[0][0]
         cmd_tuples = [(c.command, c.description) for c in commands]
         self.assertEqual(cmd_tuples, [('start', 'Start'), ('buy', 'Buy AutoLike')])
+
+    async def test_confirm_shop_order_recovers_empty_session(self):
+        # 1. Recover from callback_data (e.g. shop:confirm:1000:2237799070) with empty user_data
+        context = SimpleNamespace(
+            user_data={},
+            bot=SimpleNamespace(send_message=AsyncMock(), send_photo=AsyncMock())
+        )
+        mock_msg = SimpleNamespace(
+            reply_text=AsyncMock(),
+            edit_reply_markup=AsyncMock(),
+            chat_id=12345
+        )
+        q = SimpleNamespace(
+            from_user=SimpleNamespace(id=999888, username='testbuyer', full_name='Test Buyer'),
+            data='shop:confirm:1000:2237799070',
+            message=mock_msg
+        )
+        # Set up UPI ID so order creation proceeds
+        bot.set_setting('upi_id', 'test@upi')
+        with patch('phantom_autolike.deliver_payment_screen', new=AsyncMock()):
+            await bot.confirm_shop_order(q, context)
+        
+        # Verify order was created in database!
+        with bot.db() as c:
+            order = c.execute("SELECT * FROM shop_orders WHERE ff_uid='2237799070' ORDER BY created_at DESC LIMIT 1").fetchone()
+            self.assertIsNotNone(order)
+            self.assertEqual(order['likes'], 1000)
+            self.assertEqual(order['user_id'], 999888)
+
+        # 2. Recover from message.text when data is legacy 'shop:confirm' and empty user_data
+        context2 = SimpleNamespace(
+            user_data={},
+            bot=SimpleNamespace(send_message=AsyncMock(), send_photo=AsyncMock())
+        )
+        mock_msg2 = SimpleNamespace(
+            reply_text=AsyncMock(),
+            edit_reply_markup=AsyncMock(),
+            chat_id=12345,
+            text="🔰 PHANTOM AUTOLIKE ORDER\n\n❤️ Package: 2K Likes\n🆔 Free Fire UID: 9988776655\n💰 Amount: ₹90.00\n\n👇 Confirm your order."
+        )
+        q2 = SimpleNamespace(
+            from_user=SimpleNamespace(id=777666, username='testbuyer2', full_name='Test Buyer 2'),
+            data='shop:confirm',
+            message=mock_msg2
+        )
+        with patch('phantom_autolike.deliver_payment_screen', new=AsyncMock()):
+            await bot.confirm_shop_order(q2, context2)
+
+        with bot.db() as c:
+            order2 = c.execute("SELECT * FROM shop_orders WHERE ff_uid='9988776655' ORDER BY created_at DESC LIMIT 1").fetchone()
+            self.assertIsNotNone(order2)
+            self.assertEqual(order2['likes'], 2000)
+            self.assertEqual(order2['user_id'], 777666)
 
 
 if __name__ == '__main__':

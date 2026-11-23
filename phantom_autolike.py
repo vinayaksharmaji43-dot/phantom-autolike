@@ -629,7 +629,7 @@ async def callbacks(update: Update, context: ContextTypes.DEFAULT_TYPE):
             reply_markup=main_keyboard(q.from_user.id))
     elif q.data.startswith('shop:package:'):
         await select_shop_package(q,context)
-    elif q.data=='shop:confirm':
+    elif q.data=='shop:confirm' or q.data.startswith('shop:confirm:'):
         await confirm_shop_order(q,context)
     elif q.data=='shop:cancel':
         clear_shop_checkout(context)
@@ -654,7 +654,7 @@ async def callbacks(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await show_customer_account(q.message,q.from_user)
     elif q.data.startswith('order:package:'):
         await select_order_package(q,context)
-    elif q.data=='order:confirm':
+    elif q.data=='order:confirm' or q.data.startswith('order:confirm:'):
         await submit_duration_order_request(q,context)
     elif q.data=='order:cancel':
         context.user_data.pop('awaiting_order_uid',None)
@@ -829,7 +829,7 @@ async def handle_shop_uid(update,context):
         '👇 Confirm your order.',
         reply_markup=InlineKeyboardMarkup([[
             InlineKeyboardButton(
-                '✅ CONFIRM ORDER',callback_data='shop:confirm',
+                '✅ CONFIRM ORDER',callback_data=f'shop:confirm:{likes}:{raw}',
                 style=KeyboardButtonStyle.SUCCESS),
             InlineKeyboardButton(
                 '❌ CANCEL ORDER',callback_data='shop:cancel',
@@ -1017,6 +1017,36 @@ async def confirm_shop_order(q,context):
     likes=context.user_data.get('shop_likes')
     uid=context.user_data.get('shop_uid')
     expected_price=context.user_data.get('shop_price_minor')
+
+    # Self-healing fallback: Recover order details if session was lost/restarted
+    if not (isinstance(likes, int) and isinstance(uid, str) and isinstance(expected_price, int)):
+        if q.data and ':' in q.data:
+            parts = q.data.split(':')
+            if len(parts) >= 4 and parts[0] == 'shop' and parts[1] == 'confirm':
+                try:
+                    likes = int(parts[2])
+                    uid = str(parts[3]).strip()
+                except (ValueError, IndexError):
+                    pass
+        if (not isinstance(likes, int) or not isinstance(uid, str)) and getattr(q, 'message', None) and getattr(q.message, 'text', None):
+            m_text = q.message.text
+            m_uid = re.search(r'(?:Free Fire UID|UID):\s*(\d{6,20})', m_text)
+            if m_uid:
+                uid = m_uid.group(1)
+            m_pkg = re.search(r'Package:\s*([\d,]+)\s*(k|K)?\s*Likes', m_text)
+            if m_pkg:
+                val = int(m_pkg.group(1).replace(',', ''))
+                likes = val * 1000 if m_pkg.group(2) else val
+        if isinstance(likes, int) and isinstance(uid, str) and uid.isdigit():
+            with db() as c:
+                pkg_row = c.execute('SELECT price_minor FROM shop_prices WHERE likes=? AND active=1', (likes,)).fetchone()
+                if pkg_row:
+                    expected_price = pkg_row['price_minor']
+                    context.user_data['shop_awaiting_confirmation'] = True
+                    context.user_data['shop_likes'] = likes
+                    context.user_data['shop_uid'] = uid
+                    context.user_data['shop_price_minor'] = expected_price
+
     if (
         not context.user_data.get('shop_awaiting_confirmation')
         or not isinstance(likes,int)
@@ -1078,7 +1108,7 @@ async def confirm_shop_order(q,context):
             'Review the updated amount before confirming.',
             reply_markup=InlineKeyboardMarkup([[
                 InlineKeyboardButton(
-                    '✅ CONFIRM ORDER',callback_data='shop:confirm',
+                    '✅ CONFIRM ORDER',callback_data=f'shop:confirm:{likes}:{uid}',
                     style=KeyboardButtonStyle.SUCCESS),
                 InlineKeyboardButton(
                     '❌ CANCEL ORDER',callback_data='shop:cancel',
@@ -1407,7 +1437,7 @@ async def handle_customer_order_uid(update,context):
         'or automatically deliver likes.',
         reply_markup=InlineKeyboardMarkup([[
             InlineKeyboardButton(
-                '✅ Confirm order',callback_data='order:confirm',
+                '✅ Confirm order',callback_data=f'order:confirm:{days}:{uid}',
                 style=KeyboardButtonStyle.SUCCESS),
             InlineKeyboardButton(
                 '❌ Cancel',callback_data='order:cancel',
@@ -1420,6 +1450,35 @@ async def submit_duration_order_request(q,context):
     days=context.user_data.get('order_days')
     price_minor=context.user_data.get('order_price_minor')
     uid=context.user_data.get('order_uid')
+
+    # Self-healing fallback: Recover duration order details if session was lost/restarted
+    if not (isinstance(days, int) and isinstance(price_minor, int) and isinstance(uid, str)):
+        if q.data and ':' in q.data:
+            parts = q.data.split(':')
+            if len(parts) >= 4 and parts[0] == 'order' and parts[1] == 'confirm':
+                try:
+                    days = int(parts[2])
+                    uid = str(parts[3]).strip()
+                except (ValueError, IndexError):
+                    pass
+        if (not isinstance(days, int) or not isinstance(uid, str)) and getattr(q, 'message', None) and getattr(q.message, 'text', None):
+            m_text = q.message.text
+            m_uid = re.search(r'(?:Free Fire UID|UID):\s*(\d{6,20})', m_text)
+            if m_uid:
+                uid = m_uid.group(1)
+            m_days = re.search(r'(\d+)\s*Days', m_text)
+            if m_days:
+                days = int(m_days.group(1))
+        if isinstance(days, int) and isinstance(uid, str) and uid.isdigit():
+            with db() as c:
+                pkg_row = c.execute('SELECT price_minor FROM duration_package_prices WHERE days=?', (days,)).fetchone()
+                if pkg_row:
+                    price_minor = pkg_row['price_minor']
+                    context.user_data['awaiting_order_confirmation'] = True
+                    context.user_data['order_days'] = days
+                    context.user_data['order_uid'] = uid
+                    context.user_data['order_price_minor'] = price_minor
+
     if (
         not context.user_data.get('awaiting_order_confirmation')
         or not isinstance(days,int)
@@ -3694,6 +3753,8 @@ async def send_custom_order_message(bot, user_id, ref, ff_uid, message_text):
 
 
 def format_order_group_notification(kind, order, updated_by=None):
+    if order and not isinstance(order, dict):
+        order = dict(order)
     if kind == 'legacy':
         ref = f"AL-{order['id']}"
         member_name = order.get('player_name') or order.get('full_name') or order.get('username') or f"User {order['user_id']}"
@@ -3760,12 +3821,13 @@ async def send_order_group_notification(kind, order_id, context=None):
     bot = get_order_notify_bot(context)
     try:
         msg = await bot.send_message(chat_id=chat_id, text=text, parse_mode=ParseMode.HTML, reply_markup=keyboard)
+        msg_id = msg.message_id if isinstance(getattr(msg, 'message_id', None), (int, str)) else 0
         with db() as c:
             c.execute(
                 'INSERT INTO order_channel_notifications(order_id,chat_id,message_id,sent_at) '
                 'VALUES(?,?,?,?) ON CONFLICT(order_id) DO UPDATE SET chat_id=excluded.chat_id, '
                 'message_id=excluded.message_id, sent_at=excluded.sent_at',
-                (ref, str(chat_id), msg.message_id, now())
+                (ref, str(chat_id), msg_id, now())
             )
         log.info("Sent order notification to %s for order %s", chat_id, ref)
     except Exception as e:
@@ -4151,7 +4213,7 @@ def fetch_all_order_detail(kind, order_id):
         return None
     with db() as c:
         if kind == 'legacy':
-            return c.execute(
+            row = c.execute(
                 'SELECT o.*, COALESCE(o.region,a.region) AS region, '
                 'COALESCE(o.ff_level,a.ff_level) AS ff_level, '
                 'u.username, u.full_name '
@@ -4159,8 +4221,13 @@ def fetch_all_order_detail(kind, order_id):
                 'LEFT JOIN ff_accounts a ON a.ff_uid=o.ff_uid '
                 'LEFT JOIN users u ON u.user_id=o.user_id '
                 'WHERE o.id=?', (int(order_id),)).fetchone()
-        return c.execute(
-            'SELECT * FROM shop_orders WHERE order_id=?', (order_id,)).fetchone()
+        else:
+            row = c.execute(
+                'SELECT s.*, u.username, u.full_name '
+                'FROM shop_orders s '
+                'LEFT JOIN users u ON u.user_id=s.user_id '
+                'WHERE s.order_id=?', (order_id,)).fetchone()
+        return dict(row) if row else None
 
 
 def all_order_detail_text(kind, order):
