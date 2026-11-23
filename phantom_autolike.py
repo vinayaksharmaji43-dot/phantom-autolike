@@ -2394,7 +2394,7 @@ ADMIN_PANEL_PROMPTS = {
     'delpackage': 'Send the like quantity to remove from the shop.',
     'orderinfo': 'Send a shop Order ID such as PH-1234ABCD.',
     'allorderinfo': 'Send an AutoLike order ID (AL-123) or a shop order ID (PH-1234ABCD).',
-    'setorderstatus': 'Send: ORDER_ID STATUS (PROCESSING, COMPLETED, or CANCELLED).',
+    'setorderstatus': 'Send: ORDER_ID STATUS (PENDING, PROCESSING, COMPLETED, or CANCELLED).',
     'automaticuidupdate': 'Send a Like Update message with Player, UID, Region, Before Likes, After Likes, and Likes Given.',
     'restoredb': '📥 Send or upload the SQLite backup file (.db) now to restore all data, or reply to an existing .db file.',
     'saveemojipack': '💎 Forward a Telegram message containing Premium Emojis to save to the Emoji Pack, or tap Done.',
@@ -3361,6 +3361,7 @@ def normalized_order_status(status,order_type):
         return {
             'waiting_for_screenshot':'pending',
             'payment_pending':'pending',
+            'pending':'pending',
             'processing':'processing',
             'completed':'completed',
             'cancelled':'cancelled',
@@ -3419,10 +3420,99 @@ def all_order_rows(status_filter='all'):
     return rows
 
 
+def build_order_status_notification(kind, order, new_status):
+    norm = normalized_order_status(new_status, kind)
+    data = dict(order) if order else {}
+    if kind == 'legacy':
+        ref = f"AL-{data.get('id', '—')}"
+        ff_uid = data.get('ff_uid', '—')
+        target = data.get('target_likes')
+        package_info = f"• <b>Package:</b> {target:,} Likes" if target else "• <b>Service:</b> AutoLike"
+        if data.get('duration_days'):
+            package_info += f" ({data.get('duration_days')} Days)"
+    else:
+        ref = str(data.get('order_id', '—'))
+        ff_uid = data.get('ff_uid', '—')
+        likes = data.get('likes')
+        package_info = f"• <b>Package:</b> {shop_package_name(likes)}" if likes else "• <b>Service:</b> AutoLike"
+
+    if norm == 'pending':
+        return (
+            "⏳ <b>ORDER STATUS UPDATE: PENDING</b>\n\n"
+            "Dear Customer,\n"
+            "Your order is currently <b>PENDING</b>.\n"
+            "Our team is reviewing your order details. It will be moved to processing shortly.\n\n"
+            "📋 <b>Order Details:</b>\n"
+            f"• <b>Order ID:</b> <code>{ref}</code>\n"
+            f"• <b>Free Fire UID:</b> <code>{ff_uid}</code>\n"
+            f"{package_info}\n"
+            "• <b>Status:</b> ⏳ Pending\n\n"
+            "Thank you for your patience! We will notify you once processing begins."
+        )
+    elif norm == 'processing':
+        return (
+            "⚙️ <b>ORDER STATUS UPDATE: PROCESSING</b>\n\n"
+            "Dear Customer,\n"
+            "Great news! Your order is now <b>PROCESSING</b>.\n"
+            "Our automated system is actively fulfilling your order.\n\n"
+            "📋 <b>Order Details:</b>\n"
+            f"• <b>Order ID:</b> <code>{ref}</code>\n"
+            f"• <b>Free Fire UID:</b> <code>{ff_uid}</code>\n"
+            f"{package_info}\n"
+            "• <b>Status:</b> ⚙️ Processing\n\n"
+            "Your likes are being delivered. We will notify you once completion is confirmed!"
+        )
+    elif norm == 'completed':
+        return (
+            "✅ <b>ORDER STATUS UPDATE: COMPLETED</b>\n\n"
+            "Dear Customer,\n"
+            "Your order has been <b>COMPLETED</b> successfully! 🎉\n"
+            "All requested Free Fire likes have been delivered.\n\n"
+            "📋 <b>Order Details:</b>\n"
+            f"• <b>Order ID:</b> <code>{ref}</code>\n"
+            f"• <b>Free Fire UID:</b> <code>{ff_uid}</code>\n"
+            f"{package_info}\n"
+            "• <b>Status:</b> ✅ Completed\n\n"
+            "Thank you for choosing <b>PHANTOM AUTOLIKE</b>! We appreciate your trust and look forward to serving you again."
+        )
+    elif norm in ('cancelled', 'stopped'):
+        return (
+            "❌ <b>ORDER STATUS UPDATE: CANCELLED</b>\n\n"
+            "Dear Customer,\n"
+            "Your order has been <b>CANCELLED</b>.\n\n"
+            "📋 <b>Order Details:</b>\n"
+            f"• <b>Order ID:</b> <code>{ref}</code>\n"
+            f"• <b>Free Fire UID:</b> <code>{ff_uid}</code>\n"
+            f"{package_info}\n"
+            "• <b>Status:</b> ❌ Cancelled\n\n"
+            "If you have any questions or need assistance, please contact support via /support."
+        )
+    else:
+        return (
+            f"📦 <b>ORDER STATUS UPDATE</b>\n\n"
+            f"Your order <code>{ref}</code> status has been updated to <b>{new_status}</b>."
+        )
+
+
+async def send_order_status_notification(bot, user_id, kind, order, new_status):
+    text = build_order_status_notification(kind, order, new_status)
+    try:
+        await bot.send_message(user_id, text, parse_mode=ParseMode.HTML)
+        return True
+    except TelegramError:
+        try:
+            clean_text = re.sub(r'<[^>]+>', '', text)
+            await bot.send_message(user_id, clean_text)
+            return True
+        except TelegramError:
+            log.exception('Could not notify customer %s about order status %s', user_id, new_status)
+            return False
+
+
 ALL_ORDER_FILTERS=('all','pending','processing','completed','cancelled','failed')
 
 
-def all_orders_keyboard(status_filter,page,total):
+def all_orders_keyboard(status_filter,page,total,orders=None):
     rows=[]
     labels={
         'all':'All','pending':'Pending','processing':'Processing',
@@ -3437,6 +3527,16 @@ def all_orders_keyboard(status_filter,page,total):
                 else KeyboardButtonStyle.PRIMARY)
             for key in ALL_ORDER_FILTERS[start:start+2]
         ])
+    if orders:
+        for row in orders:
+            ref=f"AL-{row['id']}" if row['kind']=='legacy' else row['id']
+            st_icon={'pending':'⏳','processing':'⚙️','completed':'✅','cancelled':'❌'}.get(row['status'],'📦')
+            btn_text=f"{st_icon} {ref} · UID {row['ff_uid']} ({row['status'].title()})"
+            rows.append([InlineKeyboardButton(
+                btn_text,
+                callback_data=f"admin:orders:detail:{row['kind']}:{row['id']}",
+                style=KeyboardButtonStyle.PRIMARY
+            )])
     nav=[]
     if page>0:
         nav.append(InlineKeyboardButton(
@@ -3479,7 +3579,7 @@ async def show_all_orders(message,context,status_filter='all',page=0):
         lines.append(f'\nShowing {page+1}–{page+len(selected)} of {len(rows)}.')
     else:
         lines=[title,'','No orders match this filter.']
-    markup=all_orders_keyboard(status_filter,page,len(rows))
+    markup=all_orders_keyboard(status_filter,page,len(rows),orders=selected)
     if context.user_data.get('admin_panel_message_id'):
         await edit_admin_panel(context,'\n'.join(lines),reply_markup=markup)
     else:
@@ -3492,19 +3592,19 @@ async def all_orders(update,context):
 
 
 def legacy_order_transition_buttons(order):
-    transitions={
-        'pending':('processing','cancelled','failed'),
-        'in_progress':('processing','completed','stopped','failed'),
-    }
-    actions=transitions.get(order['status'],())
+    current = normalized_order_status(order['status'], 'legacy')
+    statuses = [
+        ('pending', '⏳ Pending', KeyboardButtonStyle.SUCCESS if current=='pending' else KeyboardButtonStyle.PRIMARY),
+        ('processing', '⚙️ Processing', KeyboardButtonStyle.SUCCESS if current=='processing' else KeyboardButtonStyle.PRIMARY),
+        ('completed', '✅ Completed', KeyboardButtonStyle.SUCCESS if current=='completed' else KeyboardButtonStyle.PRIMARY),
+        ('cancelled', '❌ Cancelled', KeyboardButtonStyle.DANGER if current=='cancelled' else KeyboardButtonStyle.PRIMARY),
+    ]
     return [
         InlineKeyboardButton(
-            {'in_progress':'Processing','stopped':'Cancelled'}.get(
-                status,status.replace('_',' ').title()),
+            ('• ' if status == current else '') + label,
             callback_data=f"admin:orders:set:legacy:{order['id']}:{status}",
-            style=KeyboardButtonStyle.DANGER if status in {'cancelled','stopped','failed'}
-            else KeyboardButtonStyle.SUCCESS)
-        for status in actions
+            style=style)
+        for status, label, style in statuses
     ]
 
 
@@ -3515,14 +3615,19 @@ def all_order_detail_keyboard(kind,order):
         rows.extend([buttons[index:index+2] for index in range(0,len(buttons),2)])
         ref=f"AL-{order['id']}"
     else:
-        allowed=SHOP_STATUS_TRANSITIONS.get(order['status'],set())
-        buttons=[
+        current = normalized_order_status(order['status'], 'shop')
+        statuses = [
+            ('PENDING', '⏳ Pending', KeyboardButtonStyle.SUCCESS if current=='pending' else KeyboardButtonStyle.PRIMARY),
+            ('PROCESSING', '⚙️ Processing', KeyboardButtonStyle.SUCCESS if current=='processing' else KeyboardButtonStyle.PRIMARY),
+            ('COMPLETED', '✅ Completed', KeyboardButtonStyle.SUCCESS if current=='completed' else KeyboardButtonStyle.PRIMARY),
+            ('CANCELLED', '❌ Cancelled', KeyboardButtonStyle.DANGER if current=='cancelled' else KeyboardButtonStyle.PRIMARY),
+        ]
+        buttons = [
             InlineKeyboardButton(
-                status.title(),
+                ('• ' if status.lower() == current else '') + label,
                 callback_data=f"admin:orders:set:shop:{order['order_id']}:{status}",
-                style=KeyboardButtonStyle.DANGER if status in {'CANCELLED','REJECTED'}
-                else KeyboardButtonStyle.SUCCESS)
-            for status in sorted(allowed)
+                style=style)
+            for status, label, style in statuses
         ]
         rows.extend([buttons[index:index+2] for index in range(0,len(buttons),2)])
         ref=order['order_id']
@@ -3599,26 +3704,28 @@ async def update_all_order_status(action,q,context):
         return await edit_admin_panel(
             context,'Invalid order status action.',
             reply_markup=admin_result_keyboard(context))
-    _,_,kind,order_id,new_status=parts
-    display_status={
-        'in_progress':'Processing','stopped':'Cancelled',
-    }.get(new_status,new_status.title())
+    _,_,kind,order_id,req_status=parts
     with db() as c:
         if kind=='legacy':
             order=c.execute(
-                'SELECT id,user_id,ff_uid,status FROM autolike_orders WHERE id=?',
+                'SELECT * FROM autolike_orders WHERE id=?',
                 (order_id,)).fetchone()
-            allowed={
-                'pending':{'in_progress','cancelled','failed'},
-                'in_progress':{'completed','stopped','failed'},
-            }
-            if not order or new_status not in allowed.get(order['status'],set()):
+            if not order:
                 return await edit_admin_panel(
-                    context,'Order not found or this status change is not allowed.',
+                    context,'Order not found.',
                     reply_markup=admin_result_keyboard(context))
+            norm = req_status.lower()
+            db_status = {
+                'pending': 'pending',
+                'processing': 'in_progress',
+                'in_progress': 'in_progress',
+                'completed': 'completed',
+                'cancelled': 'cancelled',
+                'stopped': 'cancelled',
+            }.get(norm, norm)
             changed=c.execute(
-                'UPDATE autolike_orders SET status=? WHERE id=? AND status=?',
-                (new_status,order['id'],order['status']))
+                'UPDATE autolike_orders SET status=? WHERE id=?',
+                (db_status,order['id']))
             if changed.rowcount!=1:
                 return await edit_admin_panel(
                     context,'Order status changed elsewhere; reopen the order and retry.',
@@ -3627,46 +3734,46 @@ async def update_all_order_status(action,q,context):
                 'INSERT INTO order_events(order_id,event_type,details,created_by,created_at) '
                 'VALUES(?,?,?,?,?)',
                 (order['id'],'status_changed',
-                 f"Status changed to {new_status} by admin {q.from_user.id}",
+                 f"Status changed to {db_status} by admin {q.from_user.id}",
                  q.from_user.id,now()))
             notify_user=order['user_id']
-            notify_text=(
-                f'📦 Your AutoLike order for UID {order["ff_uid"]} '
-                f'is now {display_status}.')
+            notify_status=db_status
+            target_order=order
         else:
             order=c.execute(
-                'SELECT order_id,user_id,ff_uid,status FROM shop_orders WHERE order_id=?',
+                'SELECT * FROM shop_orders WHERE order_id=?',
                 (order_id,)).fetchone()
-            if (not order
-                    or new_status not in SHOP_STATUS_TRANSITIONS.get(order['status'],set())):
+            if not order:
                 return await edit_admin_panel(
-                    context,'Order not found or this status change is not allowed.',
+                    context,'Order not found.',
                     reply_markup=admin_result_keyboard(context))
+            db_status = req_status.upper()
+            if db_status not in {'PENDING','PROCESSING','COMPLETED','CANCELLED'}:
+                db_status = 'PENDING'
             changed=c.execute(
                 'UPDATE shop_orders SET status=?,updated_at=?,review_note=? '
-                'WHERE order_id=? AND status=?',
-                (new_status,now(),
-                 f'Status changed to {new_status} by admin {q.from_user.id}',
-                 order_id,order['status']))
+                'WHERE order_id=?',
+                (db_status,now(),
+                 f'Status changed to {db_status} by admin {q.from_user.id}',
+                 order_id))
             if changed.rowcount!=1:
                 return await edit_admin_panel(
                     context,'Order status changed elsewhere; reopen the order and retry.',
                     reply_markup=admin_result_keyboard(context))
             notify_user=order['user_id']
-            notify_text=f'📦 Order {order_id} status updated to {new_status}.'
-    try:
-        await context.bot.send_message(notify_user,notify_text)
-        notify='Customer notified.'
-    except TelegramError:
-        log.exception('Could not notify customer for order %s',order_id)
-        notify='Customer notification failed.'
+            notify_status=db_status
+            target_order=order
+
+    notified = await send_order_status_notification(context.bot, notify_user, kind, target_order, notify_status)
+    notify = 'Customer notified.' if notified else 'Customer notification failed.'
+    display_status = {'in_progress':'Processing'}.get(db_status, db_status.title())
+
+    updated_order = fetch_all_order_detail(kind, order_id)
+    new_keyboard, _ = all_order_detail_keyboard(kind, updated_order)
+    admin_text = f"✅ Order status updated to {display_status}. {notify}\n\n" + all_order_detail_text(kind, updated_order)
     await edit_admin_panel(
-        context,f'✅ Order status updated to {display_status}. {notify}',
-        reply_markup=InlineKeyboardMarkup([[
-            InlineKeyboardButton(
-                '⬅️ Back to All Orders',
-                callback_data='admin:orders:filter:all:0')
-        ]]))
+        context, admin_text,
+        reply_markup=new_keyboard)
 
 
 async def handle_all_orders_callback(action,q,context):
@@ -3732,25 +3839,35 @@ async def order_stats(update,context):
 
 
 SHOP_STATUS_TRANSITIONS={
-    'WAITING_FOR_SCREENSHOT':{'CANCELLED'},
-    'PAYMENT_PENDING':set(),
-    'PROCESSING':{'COMPLETED','CANCELLED'},
+    'WAITING_FOR_SCREENSHOT':{'PENDING','PROCESSING','COMPLETED','CANCELLED'},
+    'PAYMENT_PENDING':{'PENDING','PROCESSING','COMPLETED','CANCELLED'},
+    'PENDING':{'PENDING','PROCESSING','COMPLETED','CANCELLED'},
+    'PROCESSING':{'PENDING','PROCESSING','COMPLETED','CANCELLED'},
+    'COMPLETED':{'PENDING','PROCESSING','CANCELLED'},
+    'CANCELLED':{'PENDING','PROCESSING'},
 }
 
 
 def shop_status_keyboard(order):
-    allowed=SHOP_STATUS_TRANSITIONS.get(order['status'],set())
-    buttons=[]
-    for status in sorted(allowed):
-        buttons.append([InlineKeyboardButton(
-            f'Update to {status}',
+    current = normalized_order_status(order['status'], 'shop')
+    statuses = [
+        ('PENDING', '⏳ Pending', KeyboardButtonStyle.SUCCESS if current=='pending' else KeyboardButtonStyle.PRIMARY),
+        ('PROCESSING', '⚙️ Processing', KeyboardButtonStyle.SUCCESS if current=='processing' else KeyboardButtonStyle.PRIMARY),
+        ('COMPLETED', '✅ Completed', KeyboardButtonStyle.SUCCESS if current=='completed' else KeyboardButtonStyle.PRIMARY),
+        ('CANCELLED', '❌ Cancelled', KeyboardButtonStyle.DANGER if current=='cancelled' else KeyboardButtonStyle.PRIMARY),
+    ]
+    buttons = [
+        InlineKeyboardButton(
+            ('• ' if status.lower() == current else '') + label,
             callback_data=f"shop:status:{order['order_id']}:{status}",
-            style=KeyboardButtonStyle.SUCCESS if status=='COMPLETED'
-            else KeyboardButtonStyle.DANGER)])
-    buttons.append([InlineKeyboardButton(
+            style=style)
+        for status, label, style in statuses
+    ]
+    rows = [buttons[i:i+2] for i in range(0, len(buttons), 2)]
+    rows.append([InlineKeyboardButton(
         '⬅️ Back to Admin Panel',callback_data='admin:menu',
         style=KeyboardButtonStyle.PRIMARY)])
-    return InlineKeyboardMarkup(buttons) if buttons else None
+    return InlineKeyboardMarkup(rows)
 
 
 async def shop_order_info(message,order_id):
@@ -3781,40 +3898,48 @@ async def order_info(update,context):
 
 
 async def set_shop_order_status(q,order_id,new_status,bot,context):
-    if new_status not in {'PROCESSING','COMPLETED','CANCELLED'}:
+    new_status = new_status.upper()
+    if new_status not in {'PENDING','PROCESSING','COMPLETED','CANCELLED'}:
         await q.answer('Invalid order status.',show_alert=True)
         return
     with db() as c:
         order=c.execute(
-            'SELECT order_id,user_id,status,payment_status FROM shop_orders WHERE order_id=?',
+            'SELECT * FROM shop_orders WHERE order_id=?',
             (order_id,)).fetchone()
         if not order:
             result='Shop order not found.'
-        elif new_status not in SHOP_STATUS_TRANSITIONS.get(order['status'],set()):
-            result=f'Cannot change {order["status"]} to {new_status}.'
         else:
             changed=c.execute(
                 'UPDATE shop_orders SET status=?,updated_at=?,review_note=? '
-                'WHERE order_id=? AND status=?',
+                'WHERE order_id=?',
                 (new_status,now(),f'Status changed to {new_status} by admin {q.from_user.id}',
-                 order_id,order['status']))
+                 order_id))
             result='updated' if changed.rowcount==1 else 'Order status changed; refresh and retry.'
     if result!='updated':
         await q.answer(result,show_alert=True)
         return
-    try:
-        await bot.send_message(
-            order['user_id'],
-            f'📦 Order {order_id} status updated to {new_status}.')
-        notify='Customer notified.'
-    except TelegramError:
-        log.exception('Could not notify customer about shop order status %s',order_id)
-        notify='Customer notification failed.'
-    await q.answer(f'Order updated. {notify}')
+    notified = await send_order_status_notification(bot, order['user_id'], 'shop', order, new_status)
+    notify = 'Customer notified.' if notified else 'Customer notification failed.'
+    await q.answer(f'Order updated to {new_status.title()}. {notify}')
+    with db() as c:
+        updated_order = c.execute('SELECT * FROM shop_orders WHERE order_id=?', (order_id,)).fetchone()
+    username = f"@{updated_order['username']}" if updated_order['username'] else 'Not set'
+    details_text = (
+        f'✅ Order {order_id} status updated to {new_status}. {notify}\n\n'
+        '🔎 SHOP ORDER DETAILS\n\n'
+        f'Order ID: {updated_order["order_id"]}\nCustomer: {updated_order["full_name"]}\n'
+        f'Telegram ID: {updated_order["user_id"]}\nUsername: {username}\n'
+        f'FF UID: {updated_order["ff_uid"]}\nPackage: {shop_package_name(updated_order["likes"])}\n'
+        f'Amount: {format_price_minor(updated_order["price_minor"])}\n'
+        f'Order status: {updated_order["status"]}\nPayment status: {updated_order["payment_status"]}\n'
+        f'Screenshot: {"Available" if updated_order["screenshot_file_id"] else "Not submitted"}\n'
+        f'Created: {updated_order["created_at"]}\nReviewed: {updated_order["reviewed_at"] or "Not reviewed"}\n'
+        f'Reviewer ID: {updated_order["reviewed_by"] or "—"}'
+    )
     try:
         await q.edit_message_text(
-            f'✅ Order {order_id} status updated to {new_status}. {notify}',
-            reply_markup=admin_result_keyboard(context))
+            details_text,
+            reply_markup=shop_status_keyboard(updated_order))
     except TelegramError:
         log.exception('Could not update admin status message for order %s',order_id)
 
@@ -3831,29 +3956,24 @@ async def set_shop_order_status_from_callback(q,context):
 async def set_order_status_command(update,context):
     if len(context.args)!=2:
         return await update.effective_message.reply_text(
-            'Usage: /setorderstatus ORDER_ID PROCESSING|COMPLETED|CANCELLED')
+            'Usage: /setorderstatus ORDER_ID PENDING|PROCESSING|COMPLETED|CANCELLED')
     order_id=context.args[0].upper()
     new_status=context.args[1].upper()
+    if new_status not in {'PENDING','PROCESSING','COMPLETED','CANCELLED'}:
+        return await update.effective_message.reply_text(
+            'Invalid status. Allowed values: PENDING, PROCESSING, COMPLETED, CANCELLED')
     with db() as c:
         order=c.execute(
-            'SELECT order_id,user_id,status FROM shop_orders WHERE order_id=?',
+            'SELECT * FROM shop_orders WHERE order_id=?',
             (order_id,)).fetchone()
         if not order:
             return await update.effective_message.reply_text('Shop order not found.')
-        if new_status not in SHOP_STATUS_TRANSITIONS.get(order['status'],set()):
-            return await update.effective_message.reply_text(
-                f'Cannot change {order["status"]} to {new_status}.')
         c.execute(
             'UPDATE shop_orders SET status=?,updated_at=?,review_note=? WHERE order_id=?',
             (new_status,now(),f'Status changed to {new_status} by admin {update.effective_user.id}',
              order_id))
-    try:
-        await context.bot.send_message(
-            order['user_id'],f'📦 Order {order_id} status updated to {new_status}.')
-        notify='Customer notified.'
-    except TelegramError:
-        log.exception('Could not notify customer about shop order status %s',order_id)
-        notify='Customer notification failed.'
+    notified = await send_order_status_notification(context.bot, order['user_id'], 'shop', order, new_status)
+    notify = 'Customer notified.' if notified else 'Customer notification failed.'
     await update.effective_message.reply_text(
         f'✅ Order {order_id} updated to {new_status}. {notify}')
 
@@ -4573,16 +4693,10 @@ async def complete_autolike(update, context):
         if not order: return await update.message.reply_text('No active order found for this UID.')
         c.execute("UPDATE autolike_orders SET status='completed' WHERE id=?",(order['id'],))
         c.execute('INSERT INTO order_events(order_id,event_type,details,created_by,created_at) VALUES(?,?,?,?,?)',(order['id'],'manually_completed','Admin marked order complete',update.effective_user.id,now()))
-    notice=(f'✅ An admin manually marked your order for FF UID {uid} as complete. '
-            'The bot cannot independently verify or deliver likes.')
-    try:
-        await context.bot.send_message(order['user_id'],notice)
-        notify_result='Buyer notified.'
-    except Exception as e:
-        log.warning('Completion notice failed for order %s: %s',order['id'],e)
-        notify_result=f'Buyer notification failed: {e}'
+    notified = await send_order_status_notification(context.bot, order['user_id'], 'legacy', order, 'completed')
+    notify_result = 'Buyer notified.' if notified else 'Buyer notification failed.'
     await update.message.reply_text(
-        f'✅ Order marked complete manually. No automatic delivery or verification was performed. {notify_result}')
+        f'✅ Order marked complete manually. {notify_result}')
 
 @admin_only
 async def stop_autolike(update,context):
