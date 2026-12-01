@@ -206,6 +206,20 @@ def init_db():
             if column not in request_columns:
                 c.execute(
                     f'ALTER TABLE duration_order_requests ADD COLUMN {column} {definition}')
+        for column, definition in (
+                ('player_name', 'TEXT'),
+                ('ff_level', 'INTEGER')):
+            if column not in request_columns:
+                c.execute(
+                    f'ALTER TABLE duration_order_requests ADD COLUMN {column} {definition}')
+        shop_order_columns = {
+            row['name'] for row in c.execute('PRAGMA table_info(shop_orders)')
+        }
+        for column, definition in (
+                ('player_name', 'TEXT'),
+                ('ff_level', 'INTEGER')):
+            if column not in shop_order_columns:
+                c.execute(f'ALTER TABLE shop_orders ADD COLUMN {column} {definition}')
         if not c.execute(
                 "SELECT 1 FROM settings WHERE key='duration_packages_seeded'").fetchone():
             for days, price_minor in DEFAULT_DURATION_PACKAGES:
@@ -262,6 +276,11 @@ def init_db():
         for b_key, b_val in backup_settings.items():
             if b_val:
                 c.execute("INSERT OR IGNORE INTO settings(key,value) VALUES(?,?)", (b_key, str(b_val)))
+
+        for key in ('player_api_url', 'player_api_key', 'player_api_region'):
+            c.execute('DELETE FROM settings WHERE key=?', (key,))
+        remove_settings_from_backup(
+            ('player_api_url', 'player_api_key', 'player_api_region'))
 
         # Sync critical environment variables into settings table
         env_upi = os.getenv('UPI_ID', '').strip() or os.getenv('DEFAULT_UPI_ID', '').strip()
@@ -340,6 +359,26 @@ def load_settings_from_backup():
     return merged
 
 
+def remove_settings_from_backup(keys):
+    keys = set(keys)
+    for path in get_settings_backup_paths():
+        if not os.path.exists(path):
+            continue
+        try:
+            with open(path, 'r', encoding='utf-8') as backup_file:
+                data = json.load(backup_file)
+            if not isinstance(data, dict):
+                continue
+            changed = any(key in data for key in keys)
+            if changed:
+                for key in keys:
+                    data.pop(key, None)
+                with open(path, 'w', encoding='utf-8') as backup_file:
+                    json.dump(data, backup_file, indent=2)
+        except (OSError, UnicodeError, json.JSONDecodeError) as exc:
+            log.warning('Could not remove retired settings from %s: %s', path, exc)
+
+
 def setting(key, default=''):
     try:
         with db() as c:
@@ -381,6 +420,52 @@ def set_setting(key, value):
     with db() as c:
         c.execute('INSERT INTO settings(key,value) VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value', (key, str(value)))
     save_setting_to_backup(key, str(value))
+
+
+async def ensure_automation_order(
+        user_id, ff_uid, target_likes, fallback_name, created_by,
+        duration_days=None, ff_level=None):
+    player_name = (fallback_name or f'User {user_id}').strip()[:64]
+    timestamp = now()
+
+    with db() as c:
+        c.execute(
+            'INSERT INTO ff_accounts(ff_uid,user_id,player_name,created_at,region,ff_level) '
+            'VALUES(?,?,?,?,?,?) ON CONFLICT(ff_uid) DO UPDATE SET '
+            'user_id=excluded.user_id, player_name=excluded.player_name, '
+            'ff_level=COALESCE(excluded.ff_level,ff_accounts.ff_level)',
+            (str(ff_uid), int(user_id), player_name, timestamp, None, ff_level))
+
+        existing = c.execute(
+            "SELECT id FROM autolike_orders "
+            "WHERE ff_uid=? AND status IN ('pending','processing','awaiting_payment','payment_review') "
+            "ORDER BY id DESC LIMIT 1",
+            (str(ff_uid),)).fetchone()
+        if existing:
+            c.execute(
+                'UPDATE autolike_orders SET user_id=?,player_name=?,target_likes=?,'
+                'ff_level=COALESCE(?,ff_level),'
+                'payment_status=CASE WHEN payment_status IN (?,?) THEN ? ELSE payment_status END '
+                'WHERE id=?',
+                (int(user_id), player_name, int(target_likes), ff_level,
+                 'unpaid', 'under_review', 'paid', existing['id']))
+            order_id = existing['id']
+        else:
+            cur = c.execute(
+                'INSERT INTO autolike_orders('
+                'ff_uid,user_id,player_name,target_likes,duration_days,status,created_at,'
+                'payment_status,region,ff_level) '
+                "VALUES(?,?,?,?,?,'pending',?,'paid',?,?)",
+                (str(ff_uid), int(user_id), player_name, int(target_likes),
+                 duration_days, timestamp, None, ff_level))
+            order_id = cur.lastrowid
+        c.execute(
+            'INSERT INTO order_events(order_id,event_type,details,created_by,created_at) '
+            'VALUES(?,?,?,?,?)',
+            (order_id, 'automation_registered',
+             f'Player {player_name}; level {ff_level or "—"}; target {int(target_likes)} likes.',
+             int(created_by), timestamp))
+    return order_id
 
 
 def setting_enabled(key, default=False):
@@ -448,7 +533,11 @@ def has_admin_workflow(context):
         'awaiting_payment_qr_upload','registration_wizard',
         'registration_wizard_step','awaiting_managed_template',
         'awaiting_like_success_report','reply_ticket',
-        'shop_awaiting_uid','shop_awaiting_confirmation',
+        'awaiting_order_info_uid','awaiting_order_info_edit',
+        'awaiting_order_remove_serial','pending_order_deletion',
+        'shop_awaiting_uid','shop_awaiting_player_name',
+        'shop_awaiting_player_level','shop_awaiting_confirmation',
+        'awaiting_order_player_name','awaiting_order_player_level',
         'shop_awaiting_payment_screenshot_order_id','awaiting_order_uid',
         'awaiting_order_confirmation','awaiting_payment_proof_request_id',
         'awaiting_order_search','awaiting_order_custom_msg','awaiting_order_chat_id','awaiting_order_bot_token'))
@@ -527,7 +616,8 @@ class AdminPanelMessageProxy:
                     'awaiting_broadcast_target','awaiting_broadcast_message',
                     'awaiting_payment_qr_upload','registration_wizard',
                     'registration_wizard_step','awaiting_managed_template',
-                    'awaiting_like_success_report','awaiting_emoji_pack_forward')):
+                    'awaiting_like_success_report','awaiting_emoji_pack_forward',
+                    'awaiting_order_info_uid','awaiting_order_info_edit')):
                 kwargs['reply_markup']=admin_cancel_keyboard()
             else:
                 kwargs['reply_markup']=admin_result_keyboard(self._context)
@@ -606,6 +696,7 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
     for key in (
             'awaiting_order_uid','awaiting_order_confirmation','order_likes',
             'order_days','order_price_minor','order_uid',
+            'awaiting_order_player_name','awaiting_order_player_level',
             'awaiting_payment_proof_request_id'):
         context.user_data.pop(key,None)
     clear_shop_checkout(context)
@@ -660,6 +751,7 @@ def main_keyboard(user_id=None):
 
 async def help_user(update, context):
     msg = ('👤 USER COMMANDS\n/start — Open dashboard\n/buy — Buy AutoLike package\n'
+           'Orders require your FF UID, player name, and level.\n'
            '/prices — View duration-based packages\n/subscribe — Subscribe to updates\n'
            '/unsubscribe — Unsubscribe\n/myorders — Check your orders\n'
            '/support — Contact support\n/myid — Show Telegram ID')
@@ -753,12 +845,12 @@ async def callbacks(update: Update, context: ContextTypes.DEFAULT_TYPE):
     elif q.data=='order:confirm' or q.data.startswith('order:confirm:'):
         await submit_duration_order_request(q,context)
     elif q.data=='order:cancel':
-        context.user_data.pop('awaiting_order_uid',None)
-        context.user_data.pop('awaiting_order_confirmation',None)
-        context.user_data.pop('order_likes',None)
-        context.user_data.pop('order_days',None)
-        context.user_data.pop('order_price_minor',None)
-        context.user_data.pop('order_uid',None)
+        for key in (
+                'awaiting_order_uid','awaiting_order_player_name',
+                'awaiting_order_player_level','awaiting_order_confirmation',
+                'order_likes','order_days','order_price_minor','order_uid',
+                'order_player_name','order_ff_level'):
+            context.user_data.pop(key,None)
         await q.message.edit_text(
             'Order request cancelled. Use /start to return to the menu.',
             reply_markup=main_keyboard(q.from_user.id))
@@ -815,8 +907,10 @@ def parse_price_minor(value):
 
 def clear_shop_checkout(context):
     for key in (
-            'shop_awaiting_uid','shop_awaiting_confirmation','shop_likes',
-            'shop_price_minor','shop_uid','shop_awaiting_payment_screenshot_order_id'):
+            'shop_awaiting_uid','shop_awaiting_player_name',
+            'shop_awaiting_player_level','shop_awaiting_confirmation','shop_likes',
+            'shop_price_minor','shop_uid','shop_player_name','shop_ff_level',
+            'shop_awaiting_payment_screenshot_order_id'):
         context.user_data.pop(key,None)
 
 
@@ -913,19 +1007,40 @@ async def handle_shop_uid(update,context):
             'That package is no longer available. Use /buy to select an active package.')
         return
     context.user_data.pop('shop_awaiting_uid',None)
+    account=registered_user(raw)
+    context.user_data.update(
+        shop_uid=raw,
+        shop_player_name=account['player_name'] if account else None,
+        shop_ff_level=account['ff_level'] if account else None)
+    await show_shop_order_confirmation(message,context)
+
+
+async def show_shop_order_confirmation(message,context):
+    likes=context.user_data.get('shop_likes')
+    uid=context.user_data.get('shop_uid')
+    if not isinstance(likes,int) or not isinstance(uid,str):
+        clear_shop_checkout(context)
+        return await message.reply_text('Your order session expired. Use /buy to start again.')
+    with db() as c:
+        package=c.execute(
+            'SELECT price_minor FROM shop_prices WHERE likes=? AND active=1',
+            (likes,)).fetchone()
+    if not package:
+        clear_shop_checkout(context)
+        return await message.reply_text(
+            'That package is no longer available. Use /buy to select an active package.')
     context.user_data.update(
         shop_awaiting_confirmation=True,
-        shop_price_minor=package['price_minor'],
-        shop_uid=raw)
+        shop_price_minor=package['price_minor'])
     await message.reply_text(
         '🔰 PHANTOM AUTOLIKE ORDER\n\n'
         f'❤️ Package: {shop_package_name(likes)}\n'
-        f'🆔 Free Fire UID: {raw}\n'
+        f'🆔 Free Fire UID: {uid}\n'
         f'💰 Amount: {format_price_minor(package["price_minor"])}\n\n'
         '👇 Confirm your order.',
         reply_markup=InlineKeyboardMarkup([[
             InlineKeyboardButton(
-                '✅ CONFIRM ORDER',callback_data=f'shop:confirm:{likes}:{raw}',
+                '✅ CONFIRM ORDER',callback_data=f'shop:confirm:{likes}:{uid}',
                 style=KeyboardButtonStyle.SUCCESS),
             InlineKeyboardButton(
                 '❌ CANCEL ORDER',callback_data='shop:cancel',
@@ -1113,6 +1228,8 @@ async def confirm_shop_order(q,context):
     likes=context.user_data.get('shop_likes')
     uid=context.user_data.get('shop_uid')
     expected_price=context.user_data.get('shop_price_minor')
+    player_name=context.user_data.get('shop_player_name')
+    ff_level=context.user_data.get('shop_ff_level')
 
     # Self-healing fallback: Recover order details if session was lost/restarted
     if not (isinstance(likes, int) and isinstance(uid, str) and isinstance(expected_price, int)):
@@ -1150,10 +1267,14 @@ async def confirm_shop_order(q,context):
         or not isinstance(expected_price,int)
     ):
         return await q.message.reply_text(
-            'No order is awaiting confirmation. Use /buy to start again.')
+            'Order details are incomplete. Use /buy to start again.')
     if not uid.isascii() or not uid.isdigit() or not 6<=len(uid)<=20:
         clear_shop_checkout(context)
         return await q.message.reply_text('Invalid UID. Use /buy and enter a valid numeric UID.')
+    account=registered_user(uid)
+    if account:
+        player_name=player_name or account['player_name']
+        ff_level=ff_level or account['ff_level']
     package_price=None
     upi_id=''
     qr_file_id=''
@@ -1190,10 +1311,10 @@ async def confirm_shop_order(q,context):
                     timestamp=now()
                     c.execute(
                         'INSERT INTO shop_orders(order_id,user_id,username,full_name,ff_uid,likes,price_minor,'
-                        'status,payment_status,upi_id,qr_file_id,created_at,updated_at) '
-                        "VALUES(?,?,?,?,?,?,?,'WAITING_FOR_SCREENSHOT','UNPAID',?,?,?,?)",
+                        'status,payment_status,upi_id,qr_file_id,created_at,updated_at,player_name,ff_level) '
+                        "VALUES(?,?,?,?,?,?,?,'WAITING_FOR_SCREENSHOT','UNPAID',?,?,?,?,?,?)",
                         (order_id,user.id,user.username,user.full_name,uid,likes,package_price,
-                         upi_id,qr_file_id,timestamp,timestamp))
+                         upi_id,qr_file_id,timestamp,timestamp,player_name,ff_level))
     if package_missing:
         clear_shop_checkout(context)
         return await q.message.reply_text(
@@ -1263,6 +1384,8 @@ def shop_payment_admin_caption(order):
         f'🆔 Telegram ID: {order["user_id"]}\n'
         f'✈️ Username: {username}\n'
         f'🎮 FF UID: {order["ff_uid"]}\n'
+        f'👤 Player: {order["player_name"] or "—"}\n'
+        f'🎚️ Player level: {order["ff_level"] or "—"}\n'
         f'❤️ Package: {shop_package_name(order["likes"])}\n'
         f'💰 Amount: {format_price_minor(order["price_minor"])}\n'
         '📌 Status: PAYMENT PENDING')
@@ -1382,10 +1505,17 @@ async def review_shop_payment(q,context):
         await finish_payment_review_message(q,'⚠️ '+result)
         return
     if action=='approve':
+        fallback_name = order['full_name'] or order['username'] or f"User {order['user_id']}"
+        automation_order_id = await ensure_automation_order(
+            order['user_id'], order['ff_uid'], order['likes'],
+            order['player_name'] or fallback_name, q.from_user.id,
+            ff_level=order['ff_level'])
         customer_text=(
             '✅ PAYMENT APPROVED\n\nYour payment has been manually verified.\n\n'
             f'🧾 Order ID: {order_id}\n🎮 FF UID: {order["ff_uid"]}\n'
+            f'👤 Player: {order["player_name"]}\n🎚️ Level: {order["ff_level"]}\n'
             f'❤️ Package: {shop_package_name(order["likes"])}\n'
+            f'⚙️ Automation record: #{automation_order_id}\n'
             'Your order is now awaiting AutoLike service processing. '
             'Likes have not been marked delivered.')
         admin_text=f'✅ Payment approved for {order_id}. Order status: PROCESSING.'
@@ -1486,7 +1616,8 @@ async def select_order_package(q,context):
         return await show_order_packages(q.message)
     for key in (
             'awaiting_order_confirmation','order_likes','order_days','order_uid',
-            'awaiting_payment_proof_request_id'):
+            'order_player_name','order_ff_level','awaiting_order_player_name',
+            'awaiting_order_player_level','awaiting_payment_proof_request_id'):
         context.user_data.pop(key,None)
     context.user_data['awaiting_order_uid']=True
     context.user_data['order_days']=days
@@ -1497,7 +1628,7 @@ async def select_order_package(q,context):
         'Buyers cannot register or change UID ownership themselves.',
         reply_markup=InlineKeyboardMarkup([[
             InlineKeyboardButton(
-                '❌ Cancel', callback_data='order:cancel',
+                '✖️ CANCEL CHECKOUT', callback_data='order:cancel',
                 style=KeyboardButtonStyle.DANGER)
         ]]))
 
@@ -1525,13 +1656,15 @@ async def handle_customer_order_uid(update,context):
         await message.reply_text('Your order session expired. Tap Order Likes and try again.')
         return
     context.user_data.pop('awaiting_order_uid',None)
-    context.user_data['awaiting_order_confirmation']=True
     context.user_data['order_uid']=uid
-    total_likes=days*220
+    context.user_data['order_player_name']=registered['player_name']
+    context.user_data['order_ff_level']=registered['ff_level']
+    context.user_data['awaiting_order_confirmation']=True
     await message.reply_text(
         'Please confirm your order:\n'
-        f'FF UID: {uid}\nPackage: {days} Days\n'
-        f'Likes: 220/day · {total_likes:,} total target likes\n'
+        f'FF UID: {uid}\n'
+        f'Package: {days} Days\n'
+        f'Likes: 220/day · {days*220:,} total target likes\n'
         f'Final price: {format_price_minor(price_minor)}\n\n'
         'An admin will review your request. The bot does not process payment '
         'or automatically deliver likes.',
@@ -1550,6 +1683,8 @@ async def submit_duration_order_request(q,context):
     days=context.user_data.get('order_days')
     price_minor=context.user_data.get('order_price_minor')
     uid=context.user_data.get('order_uid')
+    player_name=context.user_data.get('order_player_name')
+    ff_level=context.user_data.get('order_ff_level')
 
     # Self-healing fallback: Recover duration order details if session was lost/restarted
     if not (isinstance(days, int) and isinstance(price_minor, int) and isinstance(uid, str)):
@@ -1561,14 +1696,22 @@ async def submit_duration_order_request(q,context):
                     uid = str(parts[3]).strip()
                 except (ValueError, IndexError):
                     pass
-        if (not isinstance(days, int) or not isinstance(uid, str)) and getattr(q, 'message', None) and getattr(q.message, 'text', None):
+        if getattr(q, 'message', None) and getattr(q.message, 'text', None):
             m_text = q.message.text
-            m_uid = re.search(r'(?:Free Fire UID|UID):\s*(\d{6,20})', m_text)
-            if m_uid:
-                uid = m_uid.group(1)
-            m_days = re.search(r'(\d+)\s*Days', m_text)
-            if m_days:
-                days = int(m_days.group(1))
+            if not isinstance(uid,str):
+                m_uid = re.search(r'(?:Free Fire UID|UID):\s*(\d{6,20})', m_text)
+                if m_uid:
+                    uid = m_uid.group(1)
+            if not isinstance(days,int):
+                m_days = re.search(r'(\d+)\s*Days', m_text)
+                if m_days:
+                    days = int(m_days.group(1))
+            m_name = re.search(r'(?im)^Player:\s*(.+)$',m_text)
+            m_level = re.search(r'(?im)^Player level:\s*(\d+)\s*$',m_text)
+            if m_name:
+                player_name=m_name.group(1).strip()
+            if m_level:
+                ff_level=int(m_level.group(1))
         if isinstance(days, int) and isinstance(uid, str) and uid.isdigit():
             with db() as c:
                 pkg_row = c.execute('SELECT price_minor FROM duration_package_prices WHERE days=?', (days,)).fetchone()
@@ -1578,6 +1721,10 @@ async def submit_duration_order_request(q,context):
                     context.user_data['order_days'] = days
                     context.user_data['order_uid'] = uid
                     context.user_data['order_price_minor'] = price_minor
+                    if player_name:
+                        context.user_data['order_player_name']=player_name
+                    if ff_level:
+                        context.user_data['order_ff_level']=ff_level
 
     if (
         not context.user_data.get('awaiting_order_confirmation')
@@ -1586,15 +1733,18 @@ async def submit_duration_order_request(q,context):
         or not isinstance(uid,str)
     ):
         return await q.message.edit_text(
-            'No order is waiting for confirmation. Tap Order Likes to start again.',
+            'Order details are incomplete. Tap Order Likes to start again.',
             reply_markup=main_keyboard(user.id))
     registered=registered_user(uid)
     if not registered or registered['user_id']!=user.id:
-        for key in ('awaiting_order_confirmation','order_days','order_price_minor','order_uid'):
+        for key in ('awaiting_order_confirmation','order_days','order_price_minor','order_uid',
+                    'order_player_name','order_ff_level'):
             context.user_data.pop(key,None)
         return await q.message.edit_text(
             'This UID is no longer linked to your account. No order was created; contact an admin.',
             reply_markup=main_keyboard(user.id))
+    player_name=player_name or registered['player_name']
+    ff_level=ff_level or registered['ff_level']
     upi_id=setting('upi_id').strip()
     qr_file_id=setting('payment_qr_file_id').strip()
     if not upi_id:
@@ -1612,14 +1762,15 @@ async def submit_duration_order_request(q,context):
     total_likes=days*220
     with db() as c:
         cur=c.execute(
-            "INSERT INTO duration_order_requests(user_id,ff_uid,duration_days,likes_per_day,target_likes,price_minor,status,created_at,payment_status,payment_upi_id,payment_qr_file_id) "
-            "VALUES(?,?,?,?,?,?,'awaiting_payment',?,'awaiting_screenshot',?,?)",
-            (user.id,uid,days,220,total_likes,price_minor,now(),upi_id,qr_file_id))
+            "INSERT INTO duration_order_requests(user_id,ff_uid,duration_days,likes_per_day,target_likes,price_minor,player_name,ff_level,status,created_at,payment_status,payment_upi_id,payment_qr_file_id) "
+            "VALUES(?,?,?,?,?,?,?,?,'awaiting_payment',?,'awaiting_screenshot',?,?)",
+            (user.id,uid,days,220,total_likes,price_minor,player_name,ff_level,
+             now(),upi_id,qr_file_id))
         request_id=cur.lastrowid
         order=c.execute(
-            "INSERT INTO autolike_orders(ff_uid,user_id,player_name,target_likes,duration_days,price_minor,status,created_at,payment_status) "
-            "VALUES(?,?,?,?,?,?,'awaiting_payment',?,'unpaid')",
-            (uid,user.id,registered['player_name'],total_likes,days,price_minor,now()))
+            "INSERT INTO autolike_orders(ff_uid,user_id,player_name,target_likes,duration_days,price_minor,status,created_at,payment_status,ff_level) "
+            "VALUES(?,?,?,?,?,?,'awaiting_payment',?,'unpaid',?)",
+            (uid,user.id,player_name,total_likes,days,price_minor,now(),ff_level))
         order_id=order.lastrowid
         c.execute(
             'UPDATE duration_order_requests SET order_id=? WHERE id=?',
@@ -1627,9 +1778,11 @@ async def submit_duration_order_request(q,context):
         c.execute(
             'INSERT INTO order_events(order_id,event_type,details,created_by,created_at) VALUES(?,?,?,?,?)',
             (order_id,'payment_requested',
-             f'Customer requested {days} days at {format_price_minor(price_minor)}; payment not yet approved.',
+             f'Customer requested {days} days at {format_price_minor(price_minor)}; '
+             'payment not yet approved.',
              user.id,now()))
-    for key in ('awaiting_order_confirmation','order_days','order_price_minor','order_uid'):
+    for key in ('awaiting_order_confirmation','order_days','order_price_minor','order_uid',
+                'order_player_name','order_ff_level'):
         context.user_data.pop(key,None)
     await send_order_group_notification('legacy', order_id, context)
     pay_link=upi_payment_url(upi_id,price_minor,order_id)
@@ -1690,6 +1843,7 @@ def payment_review_caption(request):
         f'💳 PAYMENT PROOF — Order ID: {request["order_id"]}\n'
         f'Customer Telegram ID: {request["user_id"]}\n'
         f'Free Fire UID: {request["ff_uid"]}\n'
+        f'Player: {request["player_name"] or "—"} · Level: {request["ff_level"] or "—"}\n'
         f'Package: {request["duration_days"]} Days · '
         f'{request["likes_per_day"]} Likes/Day\n'
         f'Payment amount: {format_price_minor(request["price_minor"])}')
@@ -1788,7 +1942,7 @@ async def handle_customer_payment_proof(update,context):
 async def pending_payments(update,context):
     with db() as c:
         duration_rows=c.execute(
-            "SELECT id,order_id,user_id,ff_uid,duration_days,likes_per_day,price_minor,"
+            "SELECT id,order_id,user_id,ff_uid,player_name,ff_level,duration_days,likes_per_day,price_minor,"
             "payment_proof_file_id FROM duration_order_requests "
             "WHERE status='payment_review' AND payment_status='under_review' "
             "ORDER BY payment_submitted_at LIMIT 20").fetchall()
@@ -1908,8 +2062,18 @@ async def handle_payment_review_action(q,context):
             reply_markup=payment_review_keyboard(request_id) if keep_review_buttons else None)
         return
     if action=='approve':
+        fallback_name=request['player_name']
+        if not fallback_name:
+            account=registered_user(request['ff_uid'])
+            fallback_name=account['player_name'] if account else None
+        await ensure_automation_order(
+            request['user_id'], request['ff_uid'], request['duration_days'] * 220,
+            fallback_name,
+            q.from_user.id, request['duration_days'],
+            ff_level=request['ff_level'])
         customer_notice=(
-            f'✅ Payment approved for Order #{order_id}. The order is now registered as pending. '
+            f'✅ Payment approved for Order #{order_id} for {fallback_name} '
+            f'(Level {request["ff_level"] or "—"}). The order is now registered as pending. '
             'Likes are not automatically delivered or verified.')
         admin_notice=f'✅ Payment approved for Order #{order_id}. Order is pending manual fulfillment.'
     else:
@@ -1995,6 +2159,10 @@ async def handle_duration_order_action(q,context):
             notify='Buyer notification failed.'
         return await finish_order_request_message(
             q,context,f'AutoLike request #{request_id} rejected. {notify}')
+    await ensure_automation_order(
+        request['user_id'], request['ff_uid'], request['target_likes'],
+        registered['player_name'] if 'registered' in locals() else None,
+        q.from_user.id, request['duration_days'])
     try:
         await context.bot.send_message(
             request['user_id'],
@@ -2077,6 +2245,9 @@ async def handle_order_request_action(q,context):
         c.execute(
             'UPDATE customer_order_requests SET order_id=? WHERE id=?',
             (order_id,request_id))
+    await ensure_automation_order(
+        request['user_id'], request['ff_uid'], request['target_likes'],
+        registered['player_name'], q.from_user.id)
     try:
         await context.bot.send_message(
             request['user_id'],
@@ -2214,6 +2385,73 @@ async def handle_message(update, context):
         await handle_customer_payment_proof(update,context)
         return
     if is_admin(user.id):
+        if context.user_data.get('awaiting_order_remove_serial'):
+            raw_serial=(m.text or '').strip()
+            serial=raw_serial.lstrip('0')
+            if (
+                    not raw_serial.isascii()
+                    or not raw_serial.isdigit()
+                    or not serial):
+                await edit_admin_panel(
+                    context,
+                    'Enter the positive list number shown before the order (for example: 2).',
+                    reply_markup=InlineKeyboardMarkup([[
+                        InlineKeyboardButton(
+                            '❌ Cancel',callback_data='admin:orders:remove_cancel',
+                            style=KeyboardButtonStyle.DANGER)
+                    ]]))
+                return
+            state=context.user_data.get('all_orders_state',{})
+            selected=state.get('visible_serials',{}).get(serial)
+            if not selected:
+                await edit_admin_panel(
+                    context,
+                    'That number is not on the currently displayed All Orders page. '
+                    'Enter one of the visible list numbers, or cancel.',
+                    reply_markup=InlineKeyboardMarkup([[
+                        InlineKeyboardButton(
+                            '❌ Cancel',callback_data='admin:orders:remove_cancel',
+                            style=KeyboardButtonStyle.DANGER)
+                    ]]))
+                return
+            order=fetch_all_order_detail(selected['kind'],selected['id'])
+            if not order:
+                context.user_data.pop('awaiting_order_remove_serial',None)
+                return await show_all_orders(
+                    m,context,
+                    status_filter=state.get('filter','all'),
+                    page=state.get('page',0),
+                    search_query=state.get('search'),
+                    alert_text='⚠️ That order no longer exists.')
+            context.user_data.pop('awaiting_order_remove_serial',None)
+            context.user_data['pending_order_deletion']=selected
+            package=(
+                f"{shop_package_name(order['likes'])}"
+                if selected['kind']=='shop'
+                else f"{(order.get('target_likes') or 0):,} likes"
+            )
+            await edit_admin_panel(
+                context,
+                '⚠️ <b>CONFIRM ORDER REMOVAL</b>\n\n'
+                f"List number: <b>#{serial}</b>\n"
+                f"Order ID: <code>{html.escape(selected['ref'])}</code>\n"
+                f"Free Fire UID: <code>{html.escape(str(order['ff_uid'] or '—'))}</code>\n"
+                f"Package: {html.escape(package)}\n"
+                f"Status: {html.escape(str(order['status']))}\n\n"
+                'This permanently deletes the order and its linked request, event, delivery-report, '
+                'and notification records. The customer and Free Fire account will remain. '
+                'This cannot be undone.',
+                parse_mode=ParseMode.HTML,
+                reply_markup=InlineKeyboardMarkup([
+                    [InlineKeyboardButton(
+                        '🗑️ YES, REMOVE THIS ORDER',
+                        callback_data='admin:orders:remove_confirm',
+                        style=KeyboardButtonStyle.DANGER)],
+                    [InlineKeyboardButton(
+                        'Cancel',callback_data='admin:orders:remove_cancel',
+                        style=KeyboardButtonStyle.PRIMARY)],
+                ]))
+            return
         if context.user_data.get('awaiting_order_search'):
             context.user_data.pop('awaiting_order_search', None)
             search_text = (m.text or '').strip()
@@ -2274,6 +2512,22 @@ async def handle_message(update, context):
             context.user_data.pop('awaiting_order_bot_token', None)
             tok_text = (m.text or '').strip()
             await apply_order_bot_token_setting(tok_text, m, context)
+            return
+        if context.user_data.get('awaiting_order_info_uid'):
+            panel_message = (
+                AdminPanelMessageProxy(context, m)
+                if context.user_data.get('admin_panel_message_id') else m)
+            panel_update = SimpleNamespace(
+                effective_message=panel_message,
+                effective_user=user)
+            raw_uid = (m.text or '').strip()
+            if raw_uid.isascii() and raw_uid.isdigit() and 6 <= len(raw_uid) <= 20:
+                context.user_data.pop('awaiting_order_info_uid', None)
+            await edit_order_info(
+                panel_update, AdminContextProxy(context, raw_uid.split()))
+            return
+        if context.user_data.get('awaiting_order_info_edit'):
+            await handle_player_profile_edit_input(update, context)
             return
         if context.user_data.get('awaiting_emoji_pack_forward'):
             extracted = extract_custom_emojis_from_message(m)
@@ -2476,6 +2730,7 @@ def admin_help_text():
         'pendingpayments': '— Resend payment proofs awaiting admin review.',
         'paymenthistory': '[pending|approved|rejected|all] — Filter shop payment history.',
         'paymentsettings': '— Show configured payment methods.',
+        'editorderinfo': 'FF_UID — Open and edit the player profile linked to this UID.',
         'setautolike': 'FF_UID LIKES USER_TG_ID PLAYER_NAME — Record an order.',
         'updatelikes': 'FF_UID LIKES — Record admin-reported progress.',
         'completeautolike': 'FF_UID — Manually mark an order complete.',
@@ -2503,7 +2758,7 @@ def admin_help_text():
         'tickets': '— List support tickets.',
         'history': '— Show broadcast history.',
         'backup': '— Create and download a SQLite backup.',
-        'restoredb': '— Reply to a .db backup file with /restoredb to restore all data.',
+        'restoredb': '— View, restore, or reset the SQLite database (owner only).',
         'forward': '— Reply to a source message to forward it to the channel.',
     }
     return '👑 ADMIN COMMANDS\n' + '\n'.join(
@@ -2662,7 +2917,7 @@ ADMIN_PANEL_PROMPTS = {
     'allorderinfo': 'Send an AutoLike order ID (AL-123) or a shop order ID (PH-1234ABCD).',
     'setorderstatus': 'Send: ORDER_ID STATUS (PENDING, PROCESSING, COMPLETED, or CANCELLED).',
     'automaticuidupdate': 'Send a Like Update message with Player, UID, Region, Before Likes, After Likes, and Likes Given.',
-    'restoredb': '📥 Send or upload the SQLite backup file (.db) now to restore all data, or reply to an existing .db file.',
+    'editorderinfo': 'Send only the numeric Free Fire UID to open its player profile.',
     'saveemojipack': '💎 Forward a Telegram message containing Premium Emojis to save to the Emoji Pack, or tap Done.',
 }
 
@@ -2674,7 +2929,7 @@ ADMIN_PANEL_DIRECT_COMMANDS = {
     'showupi', 'removeupi', 'setscanner', 'showscanner',
     'removescanner', 'pendingpayments',
     'shopprices','paymenthistory','paymentsettings','orders',
-    'pending','orderstats','automaticuidupdate',
+    'pending','orderstats','automaticuidupdate','restoredb',
 }
 
 ADMIN_PANEL_ACTIONS = {
@@ -2749,6 +3004,14 @@ def automation_settings_keyboard():
         [InlineKeyboardButton(
             '💎 Save Emoji Pack',
             callback_data='admin:cmd:saveemojipack',
+            style=KeyboardButtonStyle.SUCCESS)],
+        [InlineKeyboardButton(
+            '📦 All Orders',
+            callback_data='admin:cmd:allorders',
+            style=KeyboardButtonStyle.PRIMARY)],
+        [InlineKeyboardButton(
+            '✏️ Edit Order Info',
+            callback_data='admin:cmd:editorderinfo',
             style=KeyboardButtonStyle.SUCCESS)],
         [InlineKeyboardButton(
             f'🔄 Automatic UID Update Command: {"ON" if auto_updates else "OFF"}',
@@ -2893,9 +3156,39 @@ def clear_admin_flow(context):
             'registration_wizard_step','registration_wizard_editing',
             'awaiting_managed_template','managed_template_draft',
             'managed_template_draft_type','awaiting_like_success_report',
-            'awaiting_emoji_pack_forward',
+            'awaiting_emoji_pack_forward','confirm_database_reset',
+            'awaiting_order_info_uid','awaiting_order_info_edit',
+            'order_info_edit_uid',
             'awaiting_order_search','awaiting_order_custom_msg','awaiting_order_chat_id','awaiting_order_bot_token'):
         context.user_data.pop(key,None)
+
+
+def database_restore_keyboard():
+    return InlineKeyboardMarkup([
+        [InlineKeyboardButton(
+            '📥 View / download current database',
+            callback_data='admin:database:view',
+            style=KeyboardButtonStyle.PRIMARY)],
+        [InlineKeyboardButton(
+            '🗑️ Remove database and create a new one',
+            callback_data='admin:database:reset',
+            style=KeyboardButtonStyle.DANGER)],
+        [InlineKeyboardButton(
+            '⬅️ Back to panel',callback_data='admin:menu',
+            style=KeyboardButtonStyle.PRIMARY)],
+    ])
+
+
+def database_reset_confirmation_keyboard():
+    return InlineKeyboardMarkup([
+        [InlineKeyboardButton(
+            '🗑️ YES, DELETE AND RECREATE',
+            callback_data='admin:database:reset:confirm',
+            style=KeyboardButtonStyle.DANGER)],
+        [InlineKeyboardButton(
+            'Cancel',callback_data='admin:database:menu',
+            style=KeyboardButtonStyle.PRIMARY)],
+    ])
 
 
 async def handle_admin_panel_callback(q, context):
@@ -2926,6 +3219,70 @@ async def handle_admin_panel_callback(q, context):
         if category=='automation':
             title=automation_settings_text()
         await edit_admin_panel(context,title, reply_markup=keyboard)
+        return
+    if action.startswith('database:'):
+        if not is_owner(q.from_user.id):
+            context.user_data.pop('confirm_database_reset',None)
+            await edit_admin_panel(context,'⛔ Only the original owner can manage the database.')
+            return
+        if action=='database:menu':
+            context.user_data.pop('confirm_database_reset',None)
+            await edit_admin_panel(
+                context,database_restore_menu_text(),
+                reply_markup=database_restore_keyboard())
+        elif action=='database:view':
+            context.user_data.pop('confirm_database_reset',None)
+            if not Path(DB_NAME).is_file():
+                await edit_admin_panel(
+                    context,'Database not found yet. Start the bot first.',
+                    reply_markup=database_restore_keyboard())
+                return
+            try:
+                await send_database_copy(q,context)
+            except (OSError,sqlite3.Error,TelegramError):
+                log.exception('Could not send current database to its owner')
+                await edit_admin_panel(
+                    context,
+                    '❌ Could not send the database file. Start a private chat with the bot and try again.',
+                    reply_markup=database_restore_keyboard())
+            else:
+                await edit_admin_panel(
+                    context,
+                    '✅ A copy of the current database was sent to your private bot chat. '
+                    'Open it with a SQLite viewer.',
+                    reply_markup=database_restore_keyboard())
+        elif action=='database:reset':
+            context.user_data['confirm_database_reset']=True
+            await edit_admin_panel(
+                context,
+                '⚠️ This permanently removes the current database contents and creates a fresh database. '
+                'Orders, users, and saved records will be lost. Download a copy first if you may need it. '
+                'Bot defaults and configured admins/settings may be initialized again.\n\n'
+                'Are you sure you want to continue?',
+                reply_markup=database_reset_confirmation_keyboard())
+        elif action=='database:reset:confirm':
+            if not context.user_data.pop('confirm_database_reset',False):
+                await edit_admin_panel(
+                    context,'Reset confirmation expired. Open Restore database and confirm again.',
+                    reply_markup=database_restore_keyboard())
+                return
+            try:
+                recreate_database()
+            except (OSError,sqlite3.Error,RuntimeError):
+                log.exception('Could not recreate the database')
+                await edit_admin_panel(
+                    context,
+                    '❌ The database could not be recreated. The existing database was left in place.',
+                    reply_markup=database_restore_keyboard())
+            else:
+                await edit_admin_panel(
+                    context,
+                    '✅ The database was reset and recreated. Existing orders, users, and records were removed.',
+                    reply_markup=database_restore_keyboard())
+        else:
+            await edit_admin_panel(
+                context,'Unknown database action.',
+                reply_markup=database_restore_keyboard())
         return
     if action.startswith('automation:toggle:'):
         setting_name=action.removeprefix('automation:toggle:')
@@ -2970,6 +3327,9 @@ async def handle_admin_panel_callback(q, context):
         return
     if action.startswith('orders:'):
         await handle_all_orders_callback(action,q,context)
+        return
+    if action.startswith('orderedit:'):
+        await handle_player_profile_edit_callback(action, q, context)
         return
     if action.startswith('ordernotify:'):
         sub = action.removeprefix('ordernotify:')
@@ -4125,6 +4485,15 @@ async def show_all_orders(message, context, status_filter='all', page=0, search_
                 f"   👤 {html.escape(str(r['player_name']))} (UID: <code>{r['ff_uid']}</code>)\n"
                 f"   📦 {target_str}{amount_str} · <code>{date_str}</code>"
             )
+        context.user_data['all_orders_state']['page'] = page
+        context.user_data['all_orders_state']['visible_serials'] = {
+            str(row['serial']): {
+                'kind': row['kind'],
+                'id': row['id'],
+                'ref': row['ref'],
+            }
+            for row in selected_page_rows
+        }
 
         start_idx = page + 1
         end_idx = min(page + len(selected_page_rows), total)
@@ -4212,6 +4581,12 @@ async def show_all_orders(message, context, status_filter='all', page=0, search_
         for f_key, f_label in filter_labels
     ]
     keyboard_rows.append(fb_row)
+
+    if selected_page_rows:
+        keyboard_rows.append([InlineKeyboardButton(
+            "🗑 Remove order by number",
+            callback_data="admin:orders:remove",
+            style=KeyboardButtonStyle.DANGER)])
 
     if selected_page_rows:
         order_btns = []
@@ -4330,6 +4705,49 @@ def fetch_all_order_detail(kind, order_id):
         return dict(row) if row else None
 
 
+def delete_order_record(kind,order_id):
+    with db() as c:
+        if kind=='legacy':
+            if not str(order_id).isascii() or not str(order_id).isdigit():
+                return False
+            numeric_id=int(order_id)
+            if not c.execute(
+                    'SELECT 1 FROM autolike_orders WHERE id=?',(numeric_id,)).fetchone():
+                return False
+            c.execute(
+                'DELETE FROM like_update_deliveries WHERE report_id IN '
+                '(SELECT report_id FROM like_update_reports WHERE order_id=?)',
+                (numeric_id,))
+            c.execute(
+                'DELETE FROM processed_like_updates WHERE order_id=? OR report_id IN '
+                '(SELECT report_id FROM like_update_reports WHERE order_id=?)',
+                (numeric_id,numeric_id))
+            c.execute('DELETE FROM like_update_reports WHERE order_id=?',(numeric_id,))
+            c.execute('DELETE FROM order_events WHERE order_id=?',(numeric_id,))
+            c.execute(
+                'DELETE FROM duration_order_requests WHERE order_id=?',(numeric_id,))
+            c.execute(
+                'DELETE FROM customer_order_requests WHERE order_id=?',(numeric_id,))
+            c.execute(
+                'DELETE FROM order_channel_notifications WHERE order_id=?',
+                (f'AL-{numeric_id}',))
+            deleted=c.execute(
+                'DELETE FROM autolike_orders WHERE id=?',(numeric_id,))
+            return deleted.rowcount==1
+        if kind=='shop':
+            order_id=str(order_id)
+            if not c.execute(
+                    'SELECT 1 FROM shop_orders WHERE order_id=?',(order_id,)).fetchone():
+                return False
+            c.execute(
+                'DELETE FROM order_channel_notifications WHERE order_id=?',
+                (order_id,))
+            deleted=c.execute(
+                'DELETE FROM shop_orders WHERE order_id=?',(order_id,))
+            return deleted.rowcount==1
+        return False
+
+
 def all_order_detail_text(kind, order):
     if kind == 'legacy':
         target = f"{order['target_likes']:,}" if order['target_likes'] is not None else '—'
@@ -4389,6 +4807,90 @@ async def handle_all_orders_callback(action, q, context):
     selected_ref = state.get('selected')
 
     parts = action.split(':')
+    if len(parts)>=2 and parts[1]=='remove':
+        visible_serials=state.get('visible_serials',{})
+        if not visible_serials:
+            return await show_all_orders(
+                q.message,context,
+                status_filter=status_filter,page=page,
+                search_query=search_query,
+                alert_text='There are no orders on this page to remove.')
+        context.user_data.pop('pending_order_deletion',None)
+        context.user_data.pop('awaiting_order_search',None)
+        context.user_data['awaiting_order_remove_serial']=True
+        return await edit_admin_panel(
+            context,
+            '🗑️ <b>REMOVE ORDER</b>\n\n'
+            'Enter the list number shown before the order on this All Orders page '
+            '(for example: <code>2</code>). The bot will show the matching order '
+            'and ask you to confirm before deleting it.',
+            parse_mode=ParseMode.HTML,
+            reply_markup=InlineKeyboardMarkup([[
+                InlineKeyboardButton(
+                    '❌ Cancel',callback_data='admin:orders:remove_cancel',
+                    style=KeyboardButtonStyle.DANGER)
+            ]]))
+
+    if len(parts)>=2 and parts[1]=='remove_cancel':
+        context.user_data.pop('awaiting_order_remove_serial',None)
+        context.user_data.pop('pending_order_deletion',None)
+        return await show_all_orders(
+            q.message,context,
+            status_filter=status_filter,page=page,
+            search_query=search_query,
+            selected_ref=None,alert_text='Order removal cancelled.')
+
+    if len(parts)>=2 and parts[1]=='remove_confirm':
+        pending=context.user_data.get('pending_order_deletion')
+        if not isinstance(pending,dict) or pending.get('kind') not in ('legacy','shop'):
+            context.user_data.pop('pending_order_deletion',None)
+            return await show_all_orders(
+                q.message,context,
+                status_filter=status_filter,page=page,
+                search_query=search_query,
+                selected_ref=None,
+                alert_text='Removal confirmation expired. Choose the order again.')
+        current=fetch_all_order_detail(pending['kind'],pending['id'])
+        if not current:
+            context.user_data.pop('pending_order_deletion',None)
+            return await show_all_orders(
+                q.message,context,
+                status_filter=status_filter,page=page,
+                search_query=search_query,
+                selected_ref=None,
+                alert_text='That order no longer exists.')
+        try:
+            removed=delete_order_record(pending['kind'],pending['id'])
+        except sqlite3.Error:
+            log.exception('Could not remove order %s',pending.get('ref'))
+            return await edit_admin_panel(
+                context,
+                '❌ The order could not be removed because of a database error. '
+                'You can retry or cancel.',
+                reply_markup=InlineKeyboardMarkup([
+                    [InlineKeyboardButton(
+                        '🗑️ Retry removal',
+                        callback_data='admin:orders:remove_confirm',
+                        style=KeyboardButtonStyle.DANGER)],
+                    [InlineKeyboardButton(
+                        'Cancel',callback_data='admin:orders:remove_cancel',
+                        style=KeyboardButtonStyle.PRIMARY)],
+                ]))
+        context.user_data.pop('pending_order_deletion',None)
+        if not removed:
+            return await show_all_orders(
+                q.message,context,
+                status_filter=status_filter,page=page,
+                search_query=search_query,
+                selected_ref=None,
+                alert_text='That order was already removed.')
+        return await show_all_orders(
+            q.message,context,
+            status_filter=status_filter,page=page,
+            search_query=search_query,
+            selected_ref=None,
+            alert_text=f"✅ Order {pending['ref']} removed.")
+
     if len(parts) >= 3 and parts[1] == 'filter':
         status_filter = parts[2]
         page = int(parts[3]) if len(parts) > 3 and parts[3].isdigit() else 0
@@ -4868,6 +5370,257 @@ async def set_order_status_command(update,context):
     await update.effective_message.reply_text(
         f"✅ Order {ref} updated to {badge}. {deliv}"
     )
+
+
+PLAYER_PROFILE_FIELDS = {
+    'ff_uid': ('Free Fire UID', 'Send the new numeric Free Fire UID (6–20 digits).'),
+    'player_name': ('Player name', 'Send the new player name (1–64 characters).'),
+    'ff_level': ('Player level', 'Send the new player level (1–1000).'),
+    'region': ('Region', 'Send the new region code (no spaces, up to 32 characters).'),
+}
+
+
+def player_profile_edit_keyboard():
+    fields = list(PLAYER_PROFILE_FIELDS)
+    rows = [
+        [
+            InlineKeyboardButton(
+                PLAYER_PROFILE_FIELDS[field][0],
+                callback_data=f'admin:orderedit:field:{field}',
+                style=KeyboardButtonStyle.PRIMARY)
+            for field in fields[index:index + 2]
+        ]
+        for index in range(0, len(fields), 2)
+    ]
+    rows.append([
+        InlineKeyboardButton('⬅️ Admin Panel', callback_data='admin:menu')
+    ])
+    return InlineKeyboardMarkup(rows)
+
+
+def player_profile_editor_data(uid):
+    with db() as c:
+        account = c.execute(
+            'SELECT * FROM ff_accounts WHERE ff_uid=?', (uid,)).fetchone()
+        autolike = c.execute(
+            'SELECT * FROM autolike_orders WHERE ff_uid=? ORDER BY id DESC LIMIT 1',
+            (uid,)).fetchone()
+        shop = c.execute(
+            'SELECT * FROM shop_orders WHERE ff_uid=? ORDER BY created_at DESC LIMIT 1',
+            (uid,)).fetchone()
+        duration = c.execute(
+            'SELECT * FROM duration_order_requests WHERE ff_uid=? ORDER BY id DESC LIMIT 1',
+            (uid,)).fetchone()
+        customer_request = c.execute(
+            'SELECT * FROM customer_order_requests WHERE ff_uid=? ORDER BY id DESC LIMIT 1',
+            (uid,)).fetchone()
+        counts = {
+            'AutoLike orders': c.execute(
+                'SELECT COUNT(*) FROM autolike_orders WHERE ff_uid=?', (uid,)
+            ).fetchone()[0],
+            'Duration requests': c.execute(
+                'SELECT COUNT(*) FROM duration_order_requests WHERE ff_uid=?', (uid,)
+            ).fetchone()[0],
+            'Shop orders': c.execute(
+                'SELECT COUNT(*) FROM shop_orders WHERE ff_uid=?', (uid,)
+            ).fetchone()[0],
+            'Customer requests': c.execute(
+                'SELECT COUNT(*) FROM customer_order_requests WHERE ff_uid=?', (uid,)
+            ).fetchone()[0],
+        }
+
+    if not account and not autolike and not shop and not duration and not customer_request:
+        return None
+
+    player_name = (
+        (account['player_name'] if account else None)
+        or (autolike['player_name'] if autolike else None)
+        or (shop['player_name'] if shop else None)
+        or (duration['player_name'] if duration else None)
+        or 'Not set')
+    ff_level = (
+        (account['ff_level'] if account else None)
+        or (autolike['ff_level'] if autolike else None)
+        or (shop['ff_level'] if shop else None)
+        or (duration['ff_level'] if duration else None)
+        or 'Not set')
+    region = (
+        (account['region'] if account else None)
+        or (autolike['region'] if autolike else None)
+        or 'Not set')
+    user_id = (
+        account['user_id'] if account
+        else autolike['user_id'] if autolike
+        else shop['user_id'] if shop
+        else duration['user_id'] if duration
+        else customer_request['user_id'])
+    records = ', '.join(
+        f'{count} {label.lower()}' for label, count in counts.items() if count)
+    return (
+        f'🪪 PLAYER PROFILE\n\n'
+        f'UID: {uid}\n'
+        f'Player name: {player_name}\n'
+        f'Level: {ff_level}\n'
+        f'Region: {region}\n'
+        f'Telegram owner ID: {user_id}\n'
+        f'Linked records: {records or "Registered profile only"}'
+    )
+
+
+async def show_player_profile_editor(message, context, uid, notice=None):
+    text = player_profile_editor_data(uid)
+    if text is None:
+        context.user_data.pop('order_info_edit_uid', None)
+        text = f'No registered player profile or order was found for UID {uid}.'
+        if context.user_data.get('admin_panel_message_id'):
+            return await edit_admin_panel(context, text)
+        return await message.reply_text(text)
+    context.user_data['order_info_edit_uid'] = uid
+    if notice:
+        text = f'{notice}\n\n{text}'
+    keyboard = player_profile_edit_keyboard()
+    if context.user_data.get('admin_panel_message_id'):
+        return await edit_admin_panel(context, text, reply_markup=keyboard)
+    await message.reply_text(text, reply_markup=keyboard)
+
+
+@admin_only
+async def edit_order_info(update, context):
+    if len(context.args) > 1:
+        context.user_data['awaiting_order_info_uid'] = True
+        return await update.effective_message.reply_text(
+            'Send only the numeric Free Fire UID to continue.')
+    if not context.args:
+        context.user_data['awaiting_order_info_uid'] = True
+        return await update.effective_message.reply_text(
+            'Send only the numeric Free Fire UID to open its player information.',
+            reply_markup=admin_cancel_keyboard())
+    uid = context.args[0].strip()
+    if not uid.isascii() or not uid.isdigit() or not 6 <= len(uid) <= 20:
+        context.user_data['awaiting_order_info_uid'] = True
+        return await update.effective_message.reply_text(
+            'UID must contain 6–20 digits. Send only the UID to continue.')
+    await show_player_profile_editor(update.effective_message, context, uid)
+
+
+async def handle_player_profile_edit_callback(action, q, context):
+    parts = action.split(':')
+    uid = context.user_data.get('order_info_edit_uid')
+    if not uid:
+        await q.answer('Start again by sending a UID.', show_alert=True)
+        return
+    if action == 'orderedit:profile':
+        await q.answer()
+        return await show_player_profile_editor(q.message, context, uid)
+    if len(parts) != 3:
+        await q.answer('Unknown player information action.', show_alert=True)
+        return
+    field = parts[2] if parts[1] == 'field' else None
+    if field not in PLAYER_PROFILE_FIELDS:
+        await q.answer('Unknown player information field.', show_alert=True)
+        return
+    context.user_data['awaiting_order_info_edit'] = field
+    await q.answer()
+    await edit_admin_panel(
+        context,
+        f'UID: {uid}\n{PLAYER_PROFILE_FIELDS[field][1]}',
+        reply_markup=admin_cancel_keyboard())
+
+
+async def handle_player_profile_edit_input(update, context):
+    source_message = update.effective_message
+    message = (
+        AdminPanelMessageProxy(context, source_message)
+        if context.user_data.get('admin_panel_message_id') else source_message)
+    field = context.user_data.get('awaiting_order_info_edit')
+    old_uid = context.user_data.get('order_info_edit_uid')
+    if field not in PLAYER_PROFILE_FIELDS or not old_uid:
+        context.user_data.pop('awaiting_order_info_edit', None)
+        return await message.reply_text(
+            'The profile edit session expired. Start again with Edit Order Info.')
+
+    raw = (message.text or '').strip()
+    value = raw
+    if field == 'ff_uid':
+        if not raw.isascii() or not raw.isdigit() or not 6 <= len(raw) <= 20:
+            return await message.reply_text(
+                'UID must contain 6–20 digits. Send the new UID.',
+                reply_markup=admin_cancel_keyboard())
+    elif field == 'player_name':
+        if not raw or len(raw) > 64 or any(ord(char) < 32 for char in raw):
+            return await message.reply_text(
+                'Player name must be 1–64 characters. Send the new name.',
+                reply_markup=admin_cancel_keyboard())
+    elif field == 'ff_level':
+        if not raw.isascii() or not raw.isdigit() or not 1 <= int(raw) <= 1000:
+            return await message.reply_text(
+                'Level must be a whole number from 1 to 1000. Send the new level.',
+                reply_markup=admin_cancel_keyboard())
+        value = int(raw)
+    elif field == 'region':
+        if not raw or len(raw) > 32 or any(char.isspace() for char in raw):
+            return await message.reply_text(
+                'Region must be 1–32 characters with no spaces. Send the region code.',
+                reply_markup=admin_cancel_keyboard())
+        value = raw.upper()
+
+    new_uid = str(value) if field == 'ff_uid' else old_uid
+    user_id = update.effective_user.id
+    timestamp = now()
+    uid_conflict = False
+    with db() as c:
+        if field == 'ff_uid' and new_uid != old_uid:
+            uid_conflict = any(
+                c.execute(
+                    f'SELECT 1 FROM {table} WHERE ff_uid=? LIMIT 1',
+                    (new_uid,)).fetchone()
+                for table in (
+                    'ff_accounts', 'autolike_orders', 'duration_order_requests',
+                    'customer_order_requests', 'shop_orders', 'like_update_reports'))
+        if not uid_conflict:
+            order_rows = c.execute(
+                'SELECT id FROM autolike_orders WHERE ff_uid=?', (old_uid,)
+            ).fetchall()
+            if field == 'ff_uid':
+                for table in (
+                        'ff_accounts', 'autolike_orders', 'duration_order_requests',
+                        'customer_order_requests', 'shop_orders', 'like_update_reports'):
+                    c.execute(
+                        f'UPDATE {table} SET ff_uid=? WHERE ff_uid=?',
+                        (new_uid, old_uid))
+            else:
+                c.execute(
+                    f'UPDATE ff_accounts SET {field}=? WHERE ff_uid=?',
+                    (value, old_uid))
+                c.execute(
+                    f'UPDATE autolike_orders SET {field}=? WHERE ff_uid=?',
+                    (value, old_uid))
+                if field in ('player_name', 'ff_level'):
+                    c.execute(
+                        f'UPDATE duration_order_requests SET {field}=? WHERE ff_uid=?',
+                        (value, old_uid))
+                    c.execute(
+                        f'UPDATE shop_orders SET {field}=? WHERE ff_uid=?',
+                        (value, old_uid))
+            for row in order_rows:
+                c.execute(
+                    'INSERT INTO order_events(order_id,event_type,details,created_by,created_at) '
+                    'VALUES(?,?,?,?,?)',
+                    (row['id'], 'player_profile_edited',
+                     f'{PLAYER_PROFILE_FIELDS[field][0]} changed from {old_uid} to {new_uid}.'
+                     if field == 'ff_uid'
+                     else f'{PLAYER_PROFILE_FIELDS[field][0]} updated.',
+                     user_id, timestamp))
+
+    if uid_conflict:
+        return await message.reply_text(
+            f'UID {new_uid} is already linked to a profile or order. Choose another UID.',
+            reply_markup=admin_cancel_keyboard())
+
+    context.user_data.pop('awaiting_order_info_edit', None)
+    await show_player_profile_editor(
+        message, context, new_uid,
+        notice=f'✅ {PLAYER_PROFILE_FIELDS[field][0]} updated.')
 
 
 PAYMENT_HISTORY_FILTERS={
@@ -5646,17 +6399,18 @@ async def send_my_orders(message, user_id):
     with db() as c:
         rows=c.execute(
             'SELECT id,ff_uid,player_name,target_likes,manual_likes,status,created_at,duration_days,price_minor,payment_status '
-            'FROM autolike_orders WHERE user_id=? ORDER BY id DESC LIMIT 10',(user_id,)).fetchall()
+            'FROM autolike_orders WHERE user_id=? ORDER BY id DESC LIMIT 10',
+            (user_id,)).fetchall()
         requests=c.execute(
             'SELECT id,ff_uid,target_likes,price_minor,status,order_id '
             'FROM customer_order_requests WHERE user_id=? ORDER BY id DESC LIMIT 10',
             (user_id,)).fetchall()
         duration_requests=c.execute(
-            'SELECT id,ff_uid,duration_days,likes_per_day,target_likes,price_minor,status,order_id,payment_status '
+            'SELECT id,ff_uid,player_name,ff_level,duration_days,likes_per_day,target_likes,price_minor,status,order_id,payment_status '
             'FROM duration_order_requests WHERE user_id=? ORDER BY id DESC LIMIT 10',
             (user_id,)).fetchall()
         shop_rows=c.execute(
-            'SELECT order_id,ff_uid,likes,price_minor,status,payment_status,screenshot_file_id '
+            'SELECT order_id,ff_uid,player_name,ff_level,likes,price_minor,status,payment_status,screenshot_file_id '
             'FROM shop_orders WHERE user_id=? ORDER BY created_at DESC LIMIT 10',
             (user_id,)).fetchall()
     if not rows and not requests and not duration_requests and not shop_rows:
@@ -5679,6 +6433,7 @@ async def send_my_orders(message, user_id):
             for row in requests)
         lines.extend(
             f"Order #{row['order_id'] or row['id']} · UID {row['ff_uid']} · "
+            f"{row['player_name'] or '—'} (Lv. {row['ff_level'] or '—'}) · "
             f"{row['duration_days']} days · {row['target_likes']:,} target likes · "
             f"{format_price_minor(row['price_minor'])} · "
             f"{request_status.get(row['status'],row['status'])} "
@@ -5696,6 +6451,7 @@ async def send_my_orders(message, user_id):
         lines.append('\n🛒 AutoLike shop orders')
         lines.extend(
             f"Order {row['order_id']} · UID {row['ff_uid']} · "
+            f"{row['player_name'] or '—'} (Lv. {row['ff_level'] or '—'}) · "
             f"{shop_package_name(row['likes'])} · {format_price_minor(row['price_minor'])} · "
             f"{row['status']} ({row['payment_status']})"
             for row in shop_rows)
@@ -6476,6 +7232,71 @@ async def backup(update, context):
                 pass
 
 
+def database_restore_menu_text():
+    return (
+        '📥 DATABASE RESTORE & RESET\n\n'
+        '• View / download sends a copy of the current SQLite database to your private bot chat.\n'
+        '• Restore a backup by sending a .db/.sqlite file with /restoredb, or reply to the file with /restoredb.\n'
+        '• Reset permanently removes current records and initializes a fresh database.')
+
+
+async def send_database_copy(q,context):
+    import tempfile
+    with tempfile.NamedTemporaryFile(delete=False,suffix='.db') as temp:
+        temp_path=temp.name
+    source=None
+    target=None
+    try:
+        source=sqlite3.connect(DB_NAME)
+        target=sqlite3.connect(temp_path)
+        source.backup(target)
+        target.close()
+        target=None
+        source.close()
+        source=None
+        timestamp=datetime.datetime.now().strftime('%Y%m%d_%H%M%S')
+        with open(temp_path,'rb') as database_file:
+            await context.bot.send_document(
+                chat_id=q.from_user.id,
+                document=database_file,
+                filename=f'phantom_database_{timestamp}.db',
+                caption='💾 Current PHANTOM SQLite database. Open with a SQLite viewer.')
+    finally:
+        if source is not None:
+            source.close()
+        if target is not None:
+            target.close()
+        if os.path.exists(temp_path):
+            os.remove(temp_path)
+
+
+def recreate_database():
+    global DB_NAME
+    import tempfile
+
+    database_path=os.path.abspath(DB_NAME)
+    database_dir=os.path.dirname(database_path)
+    os.makedirs(database_dir,exist_ok=True)
+    descriptor,temp_path=tempfile.mkstemp(
+        prefix='phantom_new_database_',suffix='.db',dir=database_dir)
+    os.close(descriptor)
+    original_db_name=DB_NAME
+    try:
+        DB_NAME=temp_path
+        init_db()
+        with db() as connection:
+            result=connection.execute('PRAGMA integrity_check').fetchone()[0]
+        if result!='ok':
+            raise RuntimeError(f'New database integrity check failed: {result}')
+        DB_NAME=original_db_name
+        os.replace(temp_path,database_path)
+    finally:
+        DB_NAME=original_db_name
+        for path in (temp_path,temp_path+'-wal',temp_path+'-shm'):
+            if os.path.exists(path):
+                os.remove(path)
+
+
 @owner_only
 async def restore_database(update,context):
     message=update.effective_message
@@ -6484,7 +7305,9 @@ async def restore_database(update,context):
     if not doc and reply:
         doc=getattr(reply,'document',None)
     if not doc or not str(doc.file_name or '').lower().endswith(('.db','.sqlite')):
-        return await message.reply_text('Reply to a SQLite backup file (.db) with /restoredb, or upload/send the .db file directly.')
+        return await message.reply_text(
+            database_restore_menu_text(),
+            reply_markup=database_restore_keyboard())
     try:
         tg_file=await doc.get_file()
         backup_bytes=await tg_file.download_as_bytearray()
@@ -6527,6 +7350,7 @@ ADMIN_COMMAND_HANDLERS = {
     'setlikeprice': set_like_price, 'addpackage': add_package,
     'delpackage': delete_package, 'shopprices': shop_prices,
     'allorders': all_orders, 'allorderinfo': all_order_info,
+    'editorderinfo': edit_order_info,
     'orders': shop_orders, 'pending': payment_orders_pending,
     'orderstats': order_stats, 'orderinfo': order_info,
     'setorderstatus': set_order_status_command,

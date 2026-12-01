@@ -1,8 +1,10 @@
 .env
+.venv/
+venv/
+__pycache__/
+*.py[cod]
 *.db
 *.db-shm
 *.db-wal
-__pycache__/
-*.py[cod]
 .phantom-bot*.log
 persistent_settings.json
