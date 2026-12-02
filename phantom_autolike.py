@@ -94,7 +94,7 @@ DEFAULT_REGISTRATION_TEMPLATE = (
     '❤️ Target Likes: {target_likes}\n\n'
     'Your AutoLike registration is complete.'
 )
-DEFAULT_LIKE_UPDATE_TEMPLATE = (
+LEGACY_LIKE_UPDATE_TEMPLATE = (
     '👑 PHANTOM AUTOLIKE SUCCESS\n\n'
     '👤 Player: {player_name}\n'
     '🆔 UID: {ff_uid}\n'
@@ -106,6 +106,25 @@ DEFAULT_LIKE_UPDATE_TEMPLATE = (
     '🎯 Target Likes: {target_likes}\n'
     '📊 Progress: {progress}%\n'
     '⏳ Remaining: {remaining} likes'
+)
+DEFAULT_LIKE_UPDATE_TEMPLATE = (
+    '👑 𝐏𝐇𝐀𝐍𝐓𝐎𝐌 𝐀𝐔𝐓𝐎𝐋𝐈𝐊𝐄 𝐒𝐔𝐂𝐂𝐄𝐒𝐒\n'
+    '━━━━━━━━━━━━━━━━━━━━\n\n'
+    '👤 Player: {player_name}\n'
+    '🆔 UID: {ff_uid}\n'
+    '🌐 Region: {region}\n'
+    '🎖️ FF Level: {ff_level}\n\n'
+    '💎 𝐋𝐈𝐊𝐄 𝐃𝐄𝐋𝐈𝐕𝐄𝐑𝐘\n'
+    '❤️ Before: {before_likes}\n'
+    '💖 After: {after_likes}\n'
+    '⚡ Delivered Now: +{likes_given}\n\n'
+    '🎯 𝐓𝐀𝐑𝐆𝐄𝐓 𝐓𝐑𝐀𝐂𝐊𝐈𝐍𝐆\n'
+    '👑 Total Delivered: +{total_likes_given}\n'
+    '🏆 Target: {target_likes}\n'
+    '📊 Progress: {progress}%\n'
+    '⏳ Remaining: {remaining} Likes\n\n'
+    '━━━━━━━━━━━━━━━━━━━━\n'
+    '✨ Thank you for choosing PHANTOM!'
 )
 DEFAULT_CHANNEL_ID = os.getenv('CHANNEL_ID', '').strip()
 DEFAULT_CHANNEL_LINK = os.getenv('CHANNEL_LINK', '').strip()
@@ -245,6 +264,10 @@ def init_db():
             c.execute(
                 'INSERT OR IGNORE INTO settings(key,value) VALUES(?,?)',
                 (key,value))
+        for key in ('like_update_template_original', 'like_update_template_active'):
+            c.execute(
+                'UPDATE settings SET value=? WHERE key=? AND value=?',
+                (DEFAULT_LIKE_UPDATE_TEMPLATE, key, LEGACY_LIKE_UPDATE_TEMPLATE))
         c.execute(
             "INSERT OR IGNORE INTO settings(key,value) VALUES('admin_auto_delete','0')")
         c.execute(
@@ -3715,7 +3738,8 @@ TEMPLATE_CONFIG={
             'player_name':'Example Player','ff_uid':'1234567890',
             'region':'IND','ff_level':'65',
             'before_likes':'1,500','after_likes':'2,500',
-            'likes_given':'1,000','target_likes':'5,000',
+            'likes_given':'1,000','total_likes_given':'1,000',
+            'target_likes':'5,000',
             'progress':'20','remaining':'4,000',
         },
     },
@@ -6176,6 +6200,7 @@ async def handle_like_success_report(update,context,preparsed_source=None):
                 'before_likes':f"{int(source['before_likes']):,}",
                 'after_likes':f"{int(source['after_likes']):,}",
                 'likes_given':f"{likes_given_val:,}",
+                'total_likes_given':f"{total_delivered:,}",
                 'target_likes':f'{target:,}',
                 'progress':f'{progress:g}',
                 'remaining':f'{remaining:,}',
