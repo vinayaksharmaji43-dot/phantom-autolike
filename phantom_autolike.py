@@ -175,6 +175,7 @@ def init_db():
         CREATE TABLE IF NOT EXISTS shop_prices(likes INTEGER PRIMARY KEY CHECK(likes > 0), price_minor INTEGER NOT NULL CHECK(price_minor > 0), active INTEGER NOT NULL DEFAULT 1 CHECK(active IN (0,1)), updated_by INTEGER NOT NULL, updated_at TEXT NOT NULL);
         CREATE TABLE IF NOT EXISTS shop_orders(order_id TEXT PRIMARY KEY, user_id INTEGER NOT NULL, username TEXT, full_name TEXT NOT NULL, ff_uid TEXT NOT NULL, likes INTEGER NOT NULL, price_minor INTEGER NOT NULL, status TEXT NOT NULL, payment_status TEXT NOT NULL, screenshot_file_id TEXT, upi_id TEXT NOT NULL, qr_file_id TEXT NOT NULL, created_at TEXT NOT NULL, updated_at TEXT NOT NULL, reviewed_by INTEGER, reviewed_at TEXT, review_note TEXT);
         CREATE TABLE IF NOT EXISTS order_channel_notifications(order_id TEXT PRIMARY KEY, chat_id TEXT NOT NULL, message_id INTEGER NOT NULL, sent_at TEXT NOT NULL);
+        CREATE TABLE IF NOT EXISTS force_join_chats(chat_id TEXT PRIMARY KEY, chat_type TEXT NOT NULL CHECK(chat_type IN ('channel','group')), title TEXT, invite_link TEXT NOT NULL, added_by INTEGER, added_at TEXT NOT NULL);
         CREATE INDEX IF NOT EXISTS idx_shop_orders_status_created ON shop_orders(status,created_at);
         CREATE INDEX IF NOT EXISTS idx_shop_orders_user_created ON shop_orders(user_id,created_at);
         ''')
@@ -694,22 +695,135 @@ def registered_user(uid):
 def channel_id(): return setting('channel_id', DEFAULT_CHANNEL_ID)
 def channel_link(): return setting('channel_link', DEFAULT_CHANNEL_LINK)
 
-async def membership_ok(user_id, context):
-    cid = channel_id()
-    if not cid: return True
-    try:
-        m = await context.bot.get_chat_member(cid, user_id)
-        return m.status in ('member', 'administrator', 'creator')
-    except Exception as e:
-        log.warning('Membership check failed: %s', e)
+
+def list_force_join_chats(chat_type=None):
+    with db() as c:
+        if chat_type:
+            rows = c.execute(
+                'SELECT chat_id, chat_type, title, invite_link, added_by, added_at '
+                'FROM force_join_chats WHERE chat_type=? ORDER BY added_at ASC, rowid ASC',
+                (chat_type,),
+            ).fetchall()
+        else:
+            rows = c.execute(
+                'SELECT chat_id, chat_type, title, invite_link, added_by, added_at '
+                'FROM force_join_chats ORDER BY added_at ASC, rowid ASC'
+            ).fetchall()
+    return [dict(r) for r in rows]
+
+
+def add_force_join_chat(chat_id, chat_type, title, invite_link, added_by):
+    with db() as c:
+        c.execute(
+            '''INSERT INTO force_join_chats(chat_id, chat_type, title, invite_link, added_by, added_at)
+            VALUES(?,?,?,?,?,?)
+            ON CONFLICT(chat_id) DO UPDATE SET
+                chat_type=excluded.chat_type,
+                title=excluded.title,
+                invite_link=excluded.invite_link,
+                added_by=excluded.added_by,
+                added_at=excluded.added_at''',
+            (str(chat_id), chat_type, title or str(chat_id), invite_link, added_by, now()),
+        )
+
+
+def remove_force_join_chat(chat_type, identifier):
+    items = list_force_join_chats(chat_type)
+    ident = (identifier or '').strip()
+    target = None
+    if ident.isdigit():
+        idx = int(ident)
+        if 1 <= idx <= len(items):
+            target = items[idx - 1]
+    if target is None:
+        norm = ident.lstrip('@').lower()
+        for item in items:
+            if item['chat_id'] == ident or item['invite_link'].lower() == ident.lower():
+                target = item
+                break
+            if norm and item['invite_link'].rstrip('/').split('/')[-1].lower() == norm:
+                target = item
+                break
+    if target is None:
         return None
+    with db() as c:
+        c.execute('DELETE FROM force_join_chats WHERE chat_id=? AND chat_type=?', (target['chat_id'], chat_type))
+    return target
 
 
-def membership_keyboard(link):
+def get_force_join_targets():
+    targets = list_force_join_chats()
+    seen = {t['chat_id'] for t in targets}
+    cid = str(channel_id()).strip()
+    if cid and cid not in seen:
+        targets.append({
+            'chat_id': cid,
+            'chat_type': 'channel',
+            'title': '',
+            'invite_link': channel_link(),
+        })
+    return targets
+
+
+def has_force_join_targets():
+    return bool(get_force_join_targets())
+
+
+def force_join_prompt_text():
+    targets = get_force_join_targets()
+    if len(targets) == 1 and targets[0]['chat_type'] == 'channel':
+        return 'Join our channel to continue.'
+    return 'Join all required channels and groups to continue.'
+
+
+def force_join_retry_text():
+    targets = get_force_join_targets()
+    if len(targets) == 1 and targets[0]['chat_type'] == 'channel':
+        return 'Please join the channel first, then verify again.'
+    return 'Please join all required channels and groups first, then verify again.'
+
+
+async def membership_ok(user_id, context):
+    targets = get_force_join_targets()
+    if not targets:
+        return True
+    had_error = False
+    for target in targets:
+        try:
+            m = await context.bot.get_chat_member(target['chat_id'], user_id)
+            if m.status not in ('member', 'administrator', 'creator'):
+                return False
+        except Exception as e:
+            log.warning('Membership check failed for %s: %s', target['chat_id'], e)
+            had_error = True
+    return None if had_error else True
+
+
+def membership_keyboard(link_or_targets=None):
     rows = []
-    if link:
-        rows.append([InlineKeyboardButton(
-            '📢 Join Channel', url=link, style=KeyboardButtonStyle.SUCCESS)])
+    if isinstance(link_or_targets, str):
+        if link_or_targets:
+            rows.append([InlineKeyboardButton(
+                '📢 Join Channel', url=link_or_targets, style=KeyboardButtonStyle.SUCCESS)])
+    else:
+        targets = link_or_targets if link_or_targets is not None else get_force_join_targets()
+        single_unnamed_channel = (
+            len(targets) == 1
+            and targets[0].get('chat_type') == 'channel'
+            and not targets[0].get('title')
+        )
+        for target in targets:
+            link = (target.get('invite_link') or '').strip()
+            if not link:
+                continue
+            if single_unnamed_channel:
+                label = '📢 Join Channel'
+            elif target.get('chat_type') == 'group':
+                label = f"👥 Join {target.get('title') or 'Group'}"
+            else:
+                label = f"📢 Join {target.get('title') or 'Channel'}"
+            rows.append([InlineKeyboardButton(
+                label, url=link, style=KeyboardButtonStyle.SUCCESS)])
     rows.append([InlineKeyboardButton(
         '🔄 Verify Membership', callback_data='verify_join',
         style=KeyboardButtonStyle.PRIMARY)])
@@ -725,18 +839,17 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
     clear_shop_checkout(context)
     upsert_user(update.effective_user)
     membership = True
-    if not is_admin(update.effective_user.id) and channel_id():
+    if not is_admin(update.effective_user.id) and has_force_join_targets():
         membership = await membership_ok(update.effective_user.id, context)
     if membership is not True:
-        link = channel_link()
         if membership is None:
             text = ('Welcome to *PHANTOM AUTOLIKE* 🥂\n\n'
                     'Membership could not be checked right now. Please try again shortly.')
         else:
             text = ('Welcome to *PHANTOM AUTOLIKE* 🥂\n\n'
-                    'Join our channel to continue.')
+                    + force_join_prompt_text())
         await update.message.reply_text(
-            text, reply_markup=membership_keyboard(link), parse_mode=ParseMode.MARKDOWN)
+            text, reply_markup=membership_keyboard(), parse_mode=ParseMode.MARKDOWN)
         return
     await update.message.reply_text(
         '🔰 PHANTOM AUTOLIKE 🔰\n\n'
@@ -893,12 +1006,12 @@ async def callbacks(update: Update, context: ContextTypes.DEFAULT_TYPE):
             await q.message.edit_text('✅ Membership verified. Send /start.')
         elif membership is False:
             await q.message.edit_text(
-                'Please join the channel first, then verify again.',
-                reply_markup=membership_keyboard(channel_link()))
+                force_join_retry_text(),
+                reply_markup=membership_keyboard())
         else:
             await q.message.edit_text(
                 'Membership could not be checked right now. Please try again shortly.',
-                reply_markup=membership_keyboard(channel_link()))
+                reply_markup=membership_keyboard())
     elif q.data=='subscribe':
         with db() as c: c.execute('INSERT OR IGNORE INTO subscribers VALUES(?,?)',(q.from_user.id,now()))
         await q.answer('Subscribed!', show_alert=True)
@@ -2770,6 +2883,12 @@ def admin_help_text():
         'forwarduid': 'FF_UID — Send the template to the owner and forward that exact message to the channel.',
         'send': 'USER_TG_ID MESSAGE — Send a direct message.',
         'setchannel': 'CHANNEL_LINK or CHANNEL_ID INVITE_LINK — Configure the channel.',
+        'addchannel': 'LINK/@USER or CHAT_ID INVITE_LINK — Add a force-join channel.',
+        'addgroup': 'LINK/@USER or CHAT_ID INVITE_LINK — Add a force-join group.',
+        'listchannels': '— Show added force-join channels.',
+        'listgroups': '— Show added force-join groups.',
+        'removechannel': 'CHAT_ID or NUMBER — Remove a force-join channel.',
+        'removegroup': 'CHAT_ID or NUMBER — Remove a force-join group.',
         'channelinfo': '— Show channel details and bot permissions.',
         'testchannel': '— Test the bot’s channel posting permission.',
         'broadcast': 'subscribers|all|channel|both MESSAGE — Send text directly, or provide just a target and then send any message/media.',
@@ -6843,6 +6962,148 @@ def bot_can_post(member):
     return member.status=='administrator' and getattr(member,'can_post_messages',False) is not False
 
 
+def _normalize_tme_link(raw):
+    text = (raw or '').strip()
+    if text.startswith('@') and re.fullmatch(r'@[A-Za-z0-9_]{5,}', text):
+        return f'https://t.me/{text[1:]}', text[1:]
+    public = re.fullmatch(r'(?:https?://)?t\.me/([A-Za-z0-9_]{5,})/?', text)
+    if public:
+        return f'https://t.me/{public.group(1)}', public.group(1)
+    invite = re.fullmatch(r'(?:https?://)?t\.me/(?:\+[A-Za-z0-9_-]+|joinchat/[A-Za-z0-9_-]+)', text)
+    if invite:
+        return (text if text.startswith('http') else f'https://{text}'), None
+    return None, None
+
+
+async def _add_force_join_target(update, context, expected_type):
+    cmd = f'/add{expected_type}'
+    label = 'channel' if expected_type == 'channel' else 'group'
+    example_name = 'PublicChannel' if expected_type == 'channel' else 'PublicGroup'
+    usage = (
+        f'Usage:\n'
+        f'{cmd} https://t.me/{example_name}\n'
+        f'OR\n'
+        f'{cmd} @{example_name}\n'
+        f'OR\n'
+        f'{cmd} -1001234567890 https://t.me/+InviteLink'
+    )
+    a = context.args
+    if len(a) == 1:
+        link, username = _normalize_tme_link(a[0])
+        if not link or not username:
+            return await update.message.reply_text(
+                f'For a public {label}, pass a t.me link or @username.\n'
+                f'For a private {label}, pass both CHAT_ID and INVITE_LINK:\n{cmd} -1001234567890 https://t.me/+InviteLink'
+            )
+        target_chat_ref = '@' + username
+    elif len(a) == 2:
+        target_chat_ref = a[0].strip()
+        link, _ = _normalize_tme_link(a[1])
+        if not link:
+            return await update.message.reply_text(
+                f'Provide a valid public link or private Telegram invite link.\n\n{usage}'
+            )
+    else:
+        return await update.message.reply_text(usage)
+
+    try:
+        chat = await context.bot.get_chat(target_chat_ref)
+        valid_types = ('channel',) if expected_type == 'channel' else ('group', 'supergroup')
+        if chat.type not in valid_types:
+            return await update.message.reply_text(
+                f'That chat is type "{chat.type}", not a Telegram {label}.'
+            )
+        member = await context.bot.get_chat_member(chat.id, context.bot.id)
+        if expected_type == 'channel':
+            if member.status not in ('administrator', 'creator'):
+                return await update.message.reply_text(
+                    'Add the bot as a channel administrator first so it can verify membership.'
+                )
+        elif member.status not in ('member', 'administrator', 'creator'):
+            return await update.message.reply_text(
+                'Add the bot to the group first so it can verify membership.'
+            )
+        add_force_join_chat(
+            chat.id,
+            expected_type,
+            chat.title or str(chat.id),
+            link,
+            update.effective_user.id,
+        )
+        return await update.message.reply_text(
+            f'✅ Force-join {label} added: {chat.title or chat.id}\n'
+            f'Chat ID: `{chat.id}`\n'
+            f'Link: {link}',
+            parse_mode=ParseMode.MARKDOWN,
+        )
+    except Exception as e:
+        return await update.message.reply_text(
+            f'❌ Could not add {label}. Make sure the bot is in the {label} '
+            f'{"as an admin " if expected_type == "channel" else ""}and try again.\nDetails: {str(e)[:300]}'
+        )
+
+
+async def _list_force_join_targets(update, chat_type):
+    label = 'channels' if chat_type == 'channel' else 'groups'
+    items = list_force_join_chats(chat_type)
+    if not items:
+        return await update.message.reply_text(f'No force-join {label} added yet.')
+    lines = [f'📋 Force-join {label} ({len(items)}):']
+    for i, item in enumerate(items, 1):
+        title = item.get('title') or item['chat_id']
+        lines.append(f"{i}. {title}\n   ID: `{item['chat_id']}`\n   Link: {item['invite_link']}")
+    await update.message.reply_text('\n'.join(lines), parse_mode=ParseMode.MARKDOWN)
+
+
+async def _remove_force_join_target(update, context, chat_type):
+    cmd = f'/remove{chat_type}'
+    list_cmd = f'/list{chat_type}s'
+    label = 'channel' if chat_type == 'channel' else 'group'
+    if len(context.args) != 1:
+        return await update.message.reply_text(
+            f'Usage: {cmd} CHAT_ID (or number from {list_cmd})'
+        )
+    removed = remove_force_join_chat(chat_type, context.args[0])
+    if not removed:
+        return await update.message.reply_text(
+            f'❌ Force-join {label} not found. Use {list_cmd} to view added {label}s.'
+        )
+    await update.message.reply_text(
+        f"✅ Removed force-join {label}: {removed.get('title') or removed['chat_id']} (`{removed['chat_id']}`)",
+        parse_mode=ParseMode.MARKDOWN,
+    )
+
+
+@admin_only
+async def add_channel(update, context):
+    await _add_force_join_target(update, context, 'channel')
+
+
+@admin_only
+async def add_group(update, context):
+    await _add_force_join_target(update, context, 'group')
+
+
+@admin_only
+async def list_channels(update, context):
+    await _list_force_join_targets(update, 'channel')
+
+
+@admin_only
+async def list_groups(update, context):
+    await _list_force_join_targets(update, 'group')
+
+
+@admin_only
+async def remove_channel(update, context):
+    await _remove_force_join_target(update, context, 'channel')
+
+
+@admin_only
+async def remove_group(update, context):
+    await _remove_force_join_target(update, context, 'group')
+
+
 @admin_only
 async def channel_info(update,context):
     cid=channel_id()
@@ -7398,6 +7659,9 @@ ADMIN_COMMAND_HANDLERS = {
     'likeupdatetemplate': like_update_template_menu,
     'automaticuidupdate': automatic_uid_update, 'saveemojipack': save_emoji_pack_command,
     'setchannel': set_channel, 'channelinfo': channel_info, 'testchannel': test_channel,
+    'addchannel': add_channel, 'addgroup': add_group,
+    'listchannels': list_channels, 'listgroups': list_groups,
+    'removechannel': remove_channel, 'removegroup': remove_group,
     'broadcast': broadcast, 'send': send_user, 'stats': stats, 'users': users,
     'tickets': tickets, 'history': history, 'backup': backup, 'restoredb': restore_database, 'restore': restore_database, 'forward': forward_channel,
     'schedule': schedule_message, 'scheduled': list_scheduled, 'cancelschedule': cancel_scheduled,
